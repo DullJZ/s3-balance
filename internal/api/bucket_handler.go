@@ -2,8 +2,6 @@ package api
 
 import (
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -117,97 +115,40 @@ func (h *S3Handler) handleListObjects(w http.ResponseWriter, r *http.Request, bu
 
 // handleListObjectsForVirtualBucket 列出虚拟存储桶中的对象
 func (h *S3Handler) handleListObjectsForVirtualBucket(w http.ResponseWriter, r *http.Request, bucketName string) {
-	// 解析查询参数
-	prefix := r.URL.Query().Get("prefix")
-	marker := r.URL.Query().Get("marker")
-	maxKeysStr := r.URL.Query().Get("max-keys")
-	delimiter := r.URL.Query().Get("delimiter")
-
-	maxKeys := 1000
-	if maxKeysStr != "" {
-		if mk, err := strconv.Atoi(maxKeysStr); err == nil && mk >= 0 {
-			maxKeys = mk
-		}
+	q := r.URL.Query()
+	res := ListBucketResult{
+		Xmlns: s3Namespace, Name: bucketName, Prefix: q.Get("prefix"), Delimiter: q.Get("delimiter"),
+		Marker: q.Get("marker"), EncodingType: q.Get("encoding-type"),
 	}
-
-	objects, err := h.storage.ListMappedObjects(bucketName)
+	maxKeys, err := listingMaxKeys(q)
 	if err != nil {
-		h.sendS3Error(w, "InternalError", "Failed to list virtual bucket objects", bucketName)
+		h.sendS3Error(w, "InvalidArgument", "Invalid max-keys", bucketName)
 		return
 	}
-
-	result := ListBucketResult{
-		Xmlns:          "http://s3.amazonaws.com/doc/2006-03-01/",
-		Name:           bucketName,
-		Prefix:         prefix,
-		Marker:         marker,
-		MaxKeys:        maxKeys,
-		Delimiter:      delimiter,
-		IsTruncated:    false,
-		Contents:       make([]ObjectInfo, 0, len(objects)),
-		CommonPrefixes: make([]CommonPrefix, 0),
+	res.MaxKeys = maxKeys
+	if q.Has("encoding-type") && res.EncodingType != "url" {
+		h.sendS3Error(w, "InvalidArgument", "Unsupported encoding-type", bucketName)
+		return
 	}
-
-	// 用于跟踪已添加的公共前缀
-	prefixSet := make(map[string]bool)
-
-	// 过滤对象并转换为S3格式
-	for _, obj := range objects {
-		// 前缀过滤
-		if prefix != "" && !strings.HasPrefix(obj.Key, prefix) {
-			continue
+	if res.MaxKeys > 0 {
+		objects, err := h.storage.ListMappedObjects(bucketName)
+		if err != nil {
+			h.sendS3Error(w, "InternalError", "Failed to list virtual bucket objects", bucketName)
+			return
 		}
-
-		// Marker过滤
-		if marker != "" && obj.Key <= marker {
-			continue
-		}
-
-		// 如果设置了delimiter，处理目录结构
-		if delimiter != "" {
-			// 移除prefix部分，然后查找delimiter
-			keyAfterPrefix := obj.Key
-			if prefix != "" {
-				keyAfterPrefix = strings.TrimPrefix(obj.Key, prefix)
-			}
-
-			// 查找delimiter的位置
-			delimiterPos := strings.Index(keyAfterPrefix, delimiter)
-			if delimiterPos >= 0 {
-				// 这是一个"目录"
-				commonPrefix := prefix + keyAfterPrefix[:delimiterPos+1]
-				if !prefixSet[commonPrefix] {
-					result.CommonPrefixes = append(result.CommonPrefixes, CommonPrefix{
-						Prefix: commonPrefix,
-					})
-					prefixSet[commonPrefix] = true
-				}
-				continue
-			}
-		}
-
-		// 添加到结果中
-		result.Contents = append(result.Contents, ObjectInfo{
-			Key:          obj.Key,
-			LastModified: obj.UpdatedAt,
-			ETag:         listingETag(obj),
-			Size:         obj.Size,
-			Owner:        &Owner{},
-		})
-	}
-
-	// 如果超过了最大数量，设置截断标志
-	totalItems := len(result.Contents) + len(result.CommonPrefixes)
-	if totalItems > maxKeys {
-		// 简化处理：如果总数超过maxKeys，截断Contents
-		if len(result.Contents) > maxKeys {
-			result.Contents = result.Contents[:maxKeys]
-			result.IsTruncated = true
-			result.CommonPrefixes = nil
+		cursor := listingCursor{Bucket: bucketName, Prefix: res.Prefix, Delimiter: res.Delimiter, After: res.Marker}
+		page := buildListingPage(cursor, objects, res.MaxKeys, &Owner{})
+		res.Contents, res.CommonPrefixes = page.contents, page.commonPrefixes
+		res.IsTruncated = page.nextAfter != ""
+		// Without a delimiter, clients use the last key as the next marker.
+		if res.Delimiter != "" {
+			res.NextMarker = page.nextAfter
 		}
 	}
-
-	h.sendXMLResponse(w, http.StatusOK, result)
+	if res.EncodingType == "url" {
+		encodeListingFields(res.Contents, res.CommonPrefixes, &res.Prefix, &res.Delimiter, &res.Marker, &res.NextMarker)
+	}
+	h.sendXMLResponse(w, http.StatusOK, res)
 }
 
 // handleHeadBucket 检查存储桶是否存在

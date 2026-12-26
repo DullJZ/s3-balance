@@ -96,7 +96,31 @@ go build -o s3-balance cmd/s3-balance/main.go
 - 默认监听 `http://localhost:8080`，支持 `GET /health` 健康检查、`GET /metrics` 指标（配置 `metrics.token` 后需携带 `Authorization: Bearer <token>`）。
 - 可使用 AWS CLI、s3cmd、MinIO Client 或 `python3 scripts/test_virtual_bucket_s3.py` 验证兼容性；脚本运行前需修改 endpoint 与凭据。
 - 推荐使用 SigV4、路径风格和 `s3api.proxy_mode: true`。重定向模式要求客户端能跟随下载重定向并访问后端。
-- 流式上传支持 `STREAMING-UNSIGNED-PAYLOAD-TRAILER` 的标准校验和；请求仍按 `auth_required` 配置进行 SigV4 校验。网关先将解码数据写入临时文件并验证校验和（单请求最多 5 GiB），其他 `aws-chunked` 签名变体不会被当成普通对象写入。运行环境应为临时目录预留磁盘空间。
+- 流式上传支持 `STREAMING-UNSIGNED-PAYLOAD-TRAILER`、`STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 与 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`；请求仍按 `auth_required` 配置进行 SigV4 校验，签名分块会逐块校验 `chunk-signature` 链及 trailer 签名。网关先将解码数据写入临时文件并验证校验和（单请求最多 5 GiB），未知或畸形的 `aws-chunked` 变体不会被当成普通对象写入。运行环境应为临时目录预留磁盘空间。
+- WinSCP 和 Cyberduck 使用的 ListObjects V1 支持分页与 URL 编码。虚拟桶的版本控制探测返回未启用，对象锁探测返回未配置；不提供版本控制或对象锁功能。
+- 分片上传列表按发起上传的虚拟桶过滤。升级已有数据库时，请确保执行数据库迁移（示例配置启用了 `database.auto_migrate`）；无法确认归属的历史会话不在列表中显示。
+
+### 客户端兼容性测试
+
+下表只列出已验证的操作，不代表完整兼容。客户端与 SDK 实测来自此前的 Linux 测试轮次（主要在 InstaBox，后端使用 Silo）；最新的桌面兼容性修复在 InstaBox 重跑了 Go 全量测试和桌面协议回放，未重新跑完整的真实客户端矩阵。
+
+| 实测客户端 / SDK | 覆盖操作 |
+| --- | --- |
+| AWS CLI v1 / v2 | 上传下载；v2 默认设置下完成 19 MiB 文件往返和递归删除 |
+| boto3 | 上传下载、Range、对象元数据、ListObjectsV2 跨页、显式 `DeleteObjects` 批删 |
+| MinIO Client（mc） | HTTP 签名分块上传、19 MiB 分片上传、HTTPS 上传下载、列表与删除 |
+| minio-go | HTTP 签名 trailer 上传，覆盖 CRC32、CRC32C、CRC64NVME |
+| s3cmd / s5cmd | 上传下载和删除；s3cmd 另验证了列表 |
+| rclone | 单次上传、19 MiB 分片上传、下载、列表与删除 |
+| restic | HTTP 和 HTTPS 下初始化仓库、备份、恢复，恢复文件与原文件一致 |
+| AList v3.70.0 / OpenList v4.2.10 | S3 驱动挂载、列表、上传下载与删除 |
+
+| 桌面客户端（源码协议回放，未运行客户端本体） | 覆盖操作 |
+| --- | --- |
+| WinSCP 6.7.2 | 虚拟主机风格探测、ListObjects V1 跨页、特殊文件名、上传下载、断点下载、复制后删除式重命名、分片上传 |
+| Cyberduck 9.7.0 | 路径风格列表、V1 URL 编码、上传下载、断点下载、桶级子资源探测、删除、发现已有分片并继续上传 |
+
+桌面用例见 [`internal/api/desktop_client_compat_test.go`](internal/api/desktop_client_compat_test.go)。常规回放随 `go test ./...` 执行；分片和续传回放需要额外配置独立的 S3 测试后端。
 
 ## 项目结构
 

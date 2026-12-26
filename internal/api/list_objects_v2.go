@@ -23,19 +23,15 @@ func (h *S3Handler) handleListObjectsV2(w http.ResponseWriter, r *http.Request, 
 	q := r.URL.Query()
 	res := ListBucketV2Result{
 		Xmlns: s3Namespace, Name: bucketName, Prefix: q.Get("prefix"), Delimiter: q.Get("delimiter"),
-		MaxKeys: 1000, StartAfter: q.Get("start-after"), ContinuationToken: q.Get("continuation-token"),
+		StartAfter: q.Get("start-after"), ContinuationToken: q.Get("continuation-token"),
 		EncodingType: q.Get("encoding-type"),
 	}
-	if q.Has("max-keys") {
-		maxKeys, err := strconv.Atoi(q.Get("max-keys"))
-		if err != nil || maxKeys < 0 {
-			h.sendS3Error(w, "InvalidArgument", "Invalid max-keys", bucketName)
-			return
-		}
-		if maxKeys < res.MaxKeys {
-			res.MaxKeys = maxKeys
-		}
+	maxKeys, err := listingMaxKeys(q)
+	if err != nil {
+		h.sendS3Error(w, "InvalidArgument", "Invalid max-keys", bucketName)
+		return
 	}
+	res.MaxKeys = maxKeys
 	if q.Has("encoding-type") && res.EncodingType != "url" {
 		h.sendS3Error(w, "InvalidArgument", "Unsupported encoding-type", bucketName)
 		return
@@ -69,22 +65,58 @@ func (h *S3Handler) handleListObjectsV2(w http.ResponseWriter, r *http.Request, 
 			h.sendS3Error(w, "InternalError", "Failed to list virtual bucket objects", bucketName)
 			return
 		}
-		fillListingPage(&res, cursor, objects, owner)
+		page := buildListingPage(cursor, objects, res.MaxKeys, owner)
+		res.Contents, res.CommonPrefixes = page.contents, page.commonPrefixes
+		res.KeyCount = len(page.contents) + len(page.commonPrefixes)
+		if page.nextAfter != "" {
+			cursor.After = page.nextAfter
+			data, _ := json.Marshal(cursor)
+			res.IsTruncated = true
+			res.NextContinuationToken = base64.RawURLEncoding.EncodeToString(data)
+		}
 	}
 	if res.EncodingType == "url" {
-		encode := func(key string) string { return strings.ReplaceAll(url.QueryEscape(key), "+", "%20") }
-		res.Prefix, res.Delimiter, res.StartAfter = encode(res.Prefix), encode(res.Delimiter), encode(res.StartAfter)
-		for i := range res.Contents {
-			res.Contents[i].Key = encode(res.Contents[i].Key)
-		}
-		for i := range res.CommonPrefixes {
-			res.CommonPrefixes[i].Prefix = encode(res.CommonPrefixes[i].Prefix)
-		}
+		encodeListingFields(res.Contents, res.CommonPrefixes, &res.Prefix, &res.Delimiter, &res.StartAfter)
 	}
 	h.sendXMLResponse(w, http.StatusOK, res)
 }
 
-func fillListingPage(res *ListBucketV2Result, cursor listingCursor, objects []*storage.Object, owner *Owner) {
+func listingMaxKeys(q url.Values) (int, error) {
+	const limit = 1000
+	if !q.Has("max-keys") {
+		return limit, nil
+	}
+	maxKeys, err := strconv.Atoi(q.Get("max-keys"))
+	if err != nil || maxKeys < 0 {
+		return 0, fmt.Errorf("invalid max-keys")
+	}
+	return min(maxKeys, limit), nil
+}
+
+func encodeListingFields(contents []ObjectInfo, commonPrefixes []CommonPrefix, fields ...*string) {
+	encode := func(value string) string { return strings.ReplaceAll(url.QueryEscape(value), "+", "%20") }
+	for _, field := range fields {
+		*field = encode(*field)
+	}
+	for i := range contents {
+		contents[i].Key = encode(contents[i].Key)
+	}
+	for i := range commonPrefixes {
+		commonPrefixes[i].Prefix = encode(commonPrefixes[i].Prefix)
+	}
+}
+
+type listingPage struct {
+	contents       []ObjectInfo
+	commonPrefixes []CommonPrefix
+	nextAfter      string // Nonempty only when the page is truncated.
+}
+
+func buildListingPage(cursor listingCursor, objects []*storage.Object, maxKeys int, owner *Owner) listingPage {
+	var page listingPage
+	if maxKeys == 0 {
+		return page
+	}
 	// Use one ordered key space for objects and rolled-up common prefixes.
 	// Compare the rolled-up name (not the underlying key) to the page cursor.
 	entries := make(map[string]*storage.Object)
@@ -110,23 +142,20 @@ func fillListingPage(res *ListBucketV2Result, cursor listingCursor, objects []*s
 		keys = append(keys, name)
 	}
 	sort.Strings(keys)
-	if len(keys) > res.MaxKeys {
-		keys = keys[:res.MaxKeys]
-		cursor.After = keys[len(keys)-1]
-		data, _ := json.Marshal(cursor)
-		res.IsTruncated = true
-		res.NextContinuationToken = base64.RawURLEncoding.EncodeToString(data)
+	if len(keys) > maxKeys {
+		keys = keys[:maxKeys]
+		page.nextAfter = keys[len(keys)-1]
 	}
 	for _, name := range keys {
 		if obj := entries[name]; obj != nil {
-			res.Contents = append(res.Contents, ObjectInfo{
+			page.contents = append(page.contents, ObjectInfo{
 				Key: name, LastModified: obj.UpdatedAt.UTC(), ETag: listingETag(obj), Size: obj.Size, StorageClass: "STANDARD", Owner: owner,
 			})
 		} else {
-			res.CommonPrefixes = append(res.CommonPrefixes, CommonPrefix{Prefix: name})
+			page.commonPrefixes = append(page.commonPrefixes, CommonPrefix{Prefix: name})
 		}
 	}
-	res.KeyCount = len(keys)
+	return page
 }
 
 func listingETag(obj *storage.Object) string {

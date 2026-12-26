@@ -39,8 +39,10 @@ type ListBucketResult struct {
 	Name           string         `xml:"Name"`
 	Prefix         string         `xml:"Prefix"`
 	Marker         string         `xml:"Marker"`
+	NextMarker     string         `xml:"NextMarker,omitempty"`
 	MaxKeys        int            `xml:"MaxKeys"`
 	Delimiter      string         `xml:"Delimiter,omitempty"`
+	EncodingType   string         `xml:"EncodingType,omitempty"`
 	IsTruncated    bool           `xml:"IsTruncated"`
 	Contents       []ObjectInfo   `xml:"Contents"`
 	CommonPrefixes []CommonPrefix `xml:"CommonPrefixes,omitempty"`
@@ -132,6 +134,8 @@ type ListMultipartUploadsResult struct {
 	UploadIdMarker     string         `xml:"UploadIdMarker"`
 	NextKeyMarker      string         `xml:"NextKeyMarker"`
 	NextUploadIdMarker string         `xml:"NextUploadIdMarker"`
+	Prefix             string         `xml:"Prefix,omitempty"`
+	Delimiter          string         `xml:"Delimiter,omitempty"`
 	MaxUploads         int            `xml:"MaxUploads"`
 	IsTruncated        bool           `xml:"IsTruncated"`
 	Uploads            []Upload       `xml:"Upload"`

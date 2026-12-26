@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/sha256"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -55,7 +56,7 @@ func TestPrepareUploadPayload(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := trailerRequest("/virtual/key", tc.encoding, tc.trailer, tc.length, tc.frame)
 			r.Header.Set("X-Amz-Content-Sha256", tc.mode)
-			payload, failure := prepareUploadPayload(r)
+			payload, failure := prepareUploadPayload(r, "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
 			if tc.wantCode != "" {
 				if failure == nil || failure.code != tc.wantCode {
 					t.Fatalf("error = %#v; want %s", failure, tc.wantCode)
@@ -84,10 +85,139 @@ func TestPrepareUploadPayload(t *testing.T) {
 		})
 	}
 	r := httptest.NewRequest(http.MethodPut, "/virtual/key", strings.NewReader("ordinary body"))
-	payload, failure := prepareUploadPayload(r)
+	payload, failure := prepareUploadPayload(r, "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
 	if failure != nil || payload.body != r.Body || payload.length != r.ContentLength {
 		t.Fatal("ordinary upload did not retain the original body and length")
 	}
+}
+
+const (
+	signedTestAccessKey = "AKIAIOSFODNN7EXAMPLE"
+	signedTestSecretKey = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+	signedTestAuth      = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length,Signature=b1e81bad8e91e2c3ecb398159784ee81ab5ae7ff96696e16e6db9e598b2bfe2c"
+	signedPayloadFrame  = "b;chunk-signature=9acac2e235723b4a575612ae53dde870d188d94963de176b348129a15c967f54\r\nhello world\r\n0;chunk-signature=62b0a940de7877097386f3fa6cf45bdc31e6bcfe99a6b47fd9cd98703414d078\r\n\r\n"
+	signedTestDate      = "20130524T000000Z"
+)
+
+func signedStreamRequest(frame, mode, trailer string) *http.Request {
+	r := httptest.NewRequest(http.MethodPut, "/virtual/key", strings.NewReader(frame))
+	r.Header.Set("Content-Encoding", "aws-chunked")
+	r.Header.Set("X-Amz-Content-Sha256", mode)
+	r.Header.Set("X-Amz-Date", signedTestDate)
+	r.Header.Set("Authorization", signedTestAuth)
+	r.Header.Set("X-Amz-Decoded-Content-Length", "11")
+	if trailer != "" {
+		r.Header.Set("X-Amz-Trailer", trailer)
+	}
+	return r
+}
+
+func TestPrepareSignedUploadPayload(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	valid := signedStreamRequest(signedPayloadFrame, signedPayload, "")
+	payload, failure := prepareUploadPayload(valid, signedTestAccessKey, signedTestSecretKey)
+	if failure != nil {
+		t.Fatalf("valid signed stream rejected: %+v", failure)
+	}
+	body, err := io.ReadAll(payload.body)
+	if err != nil || string(body) != "hello world" || payload.length != 11 || payload.contentEncoding != "" {
+		t.Fatalf("decoded signed body = %q length=%d encoding=%q err=%v", body, payload.length, payload.contentEncoding, err)
+	}
+	payload.cleanup()
+
+	badChunk := signedStreamRequest(strings.Replace(signedPayloadFrame, "9acac2", "000000", 1), signedPayload, "")
+	if _, failure := prepareUploadPayload(badChunk, signedTestAccessKey, signedTestSecretKey); failure == nil || failure.code != "SignatureDoesNotMatch" {
+		t.Fatalf("bad chunk signature error = %+v", failure)
+	}
+	badFinal := signedStreamRequest(strings.Replace(signedPayloadFrame, "62b0a940", "00000000", 1), signedPayload, "")
+	if _, failure := prepareUploadPayload(badFinal, signedTestAccessKey, signedTestSecretKey); failure == nil || failure.code != "SignatureDoesNotMatch" {
+		t.Fatalf("bad final chunk signature error = %+v", failure)
+	}
+	wrongLength := signedStreamRequest(signedPayloadFrame, signedPayload, "")
+	wrongLength.Header.Set("X-Amz-Decoded-Content-Length", "10")
+	if _, failure := prepareUploadPayload(wrongLength, signedTestAccessKey, signedTestSecretKey); failure == nil || failure.code != "InvalidRequest" {
+		t.Fatalf("wrong decoded length error = %+v", failure)
+	}
+	truncated := signedStreamRequest(signedPayloadFrame[:len(signedPayloadFrame)-2], signedPayload, "")
+	if _, failure := prepareUploadPayload(truncated, signedTestAccessKey, signedTestSecretKey); failure == nil || failure.code != "InvalidRequest" {
+		t.Fatalf("truncated signed stream error = %+v", failure)
+	}
+
+	// Recreate the minio-go trailer fixture from its captured wire format.
+	trailerFrame, trailerAuth, trailerSig := captureSignedTrailerFixture(t)
+	trailerReq := signedStreamRequest(trailerFrame, signedTrailerPayload, "x-amz-checksum-crc32c")
+	trailerReq.Header.Set("X-Amz-Date", "20261226T040211Z")
+	trailerReq.Header.Set("Authorization", trailerAuth)
+	payload, failure = prepareUploadPayload(trailerReq, "test", "test-secret")
+	if failure != nil {
+		t.Fatalf("valid signed trailer rejected: %+v", failure)
+	}
+	body, err = io.ReadAll(payload.body)
+	if err != nil || string(body) != "hello world" || payload.checksumName != "x-amz-checksum-crc32c" || payload.checksumValue != "yZRlqg==" {
+		t.Fatalf("signed trailer body=%q checksum=%q/%q err=%v", body, payload.checksumName, payload.checksumValue, err)
+	}
+	payload.cleanup()
+
+	badTrailer := signedStreamRequest(strings.Replace(trailerFrame, trailerSig, "0000000000000000000000000000000000000000000000000000000000000000", 1), signedTrailerPayload, "x-amz-checksum-crc32c")
+	badTrailer.Header.Set("X-Amz-Date", "20261226T040211Z")
+	badTrailer.Header.Set("Authorization", trailerAuth)
+	if _, failure := prepareUploadPayload(badTrailer, "test", "test-secret"); failure == nil || failure.code != "SignatureDoesNotMatch" {
+		t.Fatalf("bad trailer signature error = %+v", failure)
+	}
+	badCRC := signedStreamRequest(strings.Replace(trailerFrame, "yZRlqg==", "AAAAAA==", 1), signedTrailerPayload, "x-amz-checksum-crc32c")
+	badCRC.Header.Set("X-Amz-Date", "20261226T040211Z")
+	badCRC.Header.Set("Authorization", trailerAuth)
+	if _, failure := prepareUploadPayload(badCRC, "test", "test-secret"); failure == nil || failure.code != "SignatureDoesNotMatch" {
+		t.Fatalf("tampered signed checksum error = %+v", failure)
+	}
+	// A correctly signed trailer carrying a wrong checksum must fail with BadDigest.
+	wrong := &streamingSignature{
+		signingKey:    deriveStreamingKey("test-secret", "20261226", "us-east-1", "s3"),
+		seedSignature: "322f8928bb53447cd9725a7f4d69054e960d6f9c96a9b43ca86c7b7d989a25b2",
+		amzDate:       "20261226T040211Z",
+		scope:         "20261226/us-east-1/s3/aws4_request",
+		verify:        true,
+	}
+	chunk1 := signedChunkSignature(wrong, wrong.seedSignature, sha256Sum([]byte("hello world")))
+	chunk0 := signedChunkSignature(wrong, chunk1, sha256Sum(nil))
+	badBlock := "x-amz-checksum-crc32c:AAAAAA==\n"
+	badSig := signedTrailerSignature(wrong, chunk0, sha256Sum([]byte(badBlock)))
+	badDigestFrame := "b;chunk-signature=" + chunk1 + "\r\nhello world\r\n0;chunk-signature=" + chunk0 + "\r\n" + badBlock + "\r\nx-amz-trailer-signature:" + badSig + "\r\n\r\n"
+	badDigest := signedStreamRequest(badDigestFrame, signedTrailerPayload, "x-amz-checksum-crc32c")
+	badDigest.Header.Set("X-Amz-Date", "20261226T040211Z")
+	badDigest.Header.Set("Authorization", trailerAuth)
+	if _, failure := prepareUploadPayload(badDigest, "test", "test-secret"); failure == nil || failure.code != "BadDigest" {
+		t.Fatalf("bad signed checksum error = %+v", failure)
+	}
+	files, err := os.ReadDir(os.TempDir())
+	if err != nil || len(files) != 0 {
+		t.Errorf("spool files left after signed requests: %v, %v", files, err)
+	}
+}
+
+// captureSignedTrailerFixture produces a deterministic minio-go style
+// STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER body. The expected signatures are
+// computed with the same public SigV4 formulas used by S3 clients.
+func captureSignedTrailerFixture(t *testing.T) (string, string, string) {
+	t.Helper()
+	sign := &streamingSignature{
+		signingKey:    deriveStreamingKey("test-secret", "20261226", "us-east-1", "s3"),
+		seedSignature: "322f8928bb53447cd9725a7f4d69054e960d6f9c96a9b43ca86c7b7d989a25b2",
+		amzDate:       "20261226T040211Z",
+		scope:         "20261226/us-east-1/s3/aws4_request",
+		verify:        true,
+	}
+	chunk1 := signedChunkSignature(sign, sign.seedSignature, sha256Sum([]byte("hello world")))
+	chunk0 := signedChunkSignature(sign, chunk1, sha256Sum(nil))
+	trailerBlock := "x-amz-checksum-crc32c:yZRlqg==\n"
+	trailerSig := signedTrailerSignature(sign, chunk0, sha256Sum([]byte(trailerBlock)))
+	frame := "b;chunk-signature=" + chunk1 + "\r\nhello world\r\n0;chunk-signature=" + chunk0 + "\r\n" + trailerBlock + "\r\nx-amz-trailer-signature:" + trailerSig + "\r\n\r\n"
+	return frame, "AWS4-HMAC-SHA256 Credential=test/20261226/us-east-1/s3/aws4_request,SignedHeaders=host;x-amz-checksum-algorithm;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-trailer,Signature=" + sign.seedSignature, trailerSig
+}
+
+func sha256Sum(data []byte) []byte {
+	sum := sha256.Sum256(data)
+	return sum[:]
 }
 
 func TestTransferRoutes(t *testing.T) {

@@ -1,8 +1,10 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -391,14 +393,27 @@ func (s *Service) GetBucketOperationCounts() (map[string]OperationCounts, error)
 	return result, nil
 }
 
-// RecordUploadSession 记录上传会话
+// RecordUploadSession records a session without verified virtual-bucket ownership.
 func (s *Service) RecordUploadSession(uploadID, key, bucketName string, size int64) error {
+	return s.recordUploadSession(uploadID, key, bucketName, nil, size)
+}
+
+// RecordBucketUploadSession records ownership from the initiating request, not from an object mapping.
+func (s *Service) RecordBucketUploadSession(uploadID, key, bucketName, virtualBucketName string, size int64) error {
+	if virtualBucketName == "" {
+		return errors.New("virtual bucket name is required")
+	}
+	return s.recordUploadSession(uploadID, key, bucketName, &virtualBucketName, size)
+}
+
+func (s *Service) recordUploadSession(uploadID, key, bucketName string, virtualBucketName *string, size int64) error {
 	session := &UploadSession{
-		UploadID:   uploadID,
-		Key:        key,
-		BucketName: bucketName,
-		Size:       size,
-		Status:     "pending",
+		UploadID:          uploadID,
+		Key:               key,
+		BucketName:        bucketName,
+		VirtualBucketName: virtualBucketName,
+		Size:              size,
+		Status:            "pending",
 	}
 
 	if err := s.db.Create(session).Error; err != nil {
@@ -457,6 +472,109 @@ func (s *Service) GetUploadSessionSize(uploadID string) (int64, error) {
 		return 0, fmt.Errorf("failed to get upload session size: %w", err)
 	}
 	return session.Size, nil
+}
+
+const MaxMultipartUploads = 1000
+
+// MultipartUploadListOptions defines a page over the virtual bucket's pending sessions.
+type MultipartUploadListOptions struct {
+	Prefix, Delimiter         string
+	KeyMarker, UploadIDMarker string
+	MaxUploads                int
+}
+
+// MultipartUploadPage contains at most MaxUploads uploads and common prefixes combined.
+type MultipartUploadPage struct {
+	Uploads                           []UploadSession
+	CommonPrefixes                    []string
+	NextKeyMarker, NextUploadIDMarker string
+	IsTruncated                       bool
+}
+
+// ListPendingMultipartUploads uses the verified virtual bucket recorded at initiation.
+// A mutable object mapping cannot establish ownership of an older upload session.
+func (s *Service) ListPendingMultipartUploads(ctx context.Context, virtualBucketName string, opts MultipartUploadListOptions) (MultipartUploadPage, error) {
+	var page MultipartUploadPage
+	if virtualBucketName == "" {
+		return page, errors.New("virtual bucket name is required")
+	}
+	if opts.MaxUploads < 0 || opts.MaxUploads > MaxMultipartUploads {
+		return page, errors.New("invalid multipart upload page size")
+	}
+	if opts.MaxUploads == 0 {
+		return page, nil
+	}
+
+	// Match S3's bytewise ordering, independently of the database default
+	// collation (notably MySQL's case-insensitive and space-padding collations).
+	key, uploadID, owner := "`key` COLLATE BINARY", "upload_id COLLATE BINARY", "virtual_bucket_name COLLATE BINARY"
+	switch s.db.Dialector.Name() {
+	case "mysql":
+		key, uploadID, owner = "CAST(`key` AS BINARY)", "CAST(upload_id AS BINARY)", "CAST(virtual_bucket_name AS BINARY)"
+	case "postgres":
+		key, uploadID, owner = `"key" COLLATE "C"`, `upload_id COLLATE "C"`, `virtual_bucket_name COLLATE "C"`
+	}
+	query := s.db.WithContext(ctx).Model(&UploadSession{}).Select("key", "upload_id", "created_at").
+		Where("virtual_bucket_name = ? AND "+owner+" = ? AND status = ?", virtualBucketName, virtualBucketName, "pending")
+	if opts.Prefix != "" {
+		query = query.Where(key+" >= ?", opts.Prefix)
+	}
+	if opts.KeyMarker != "" {
+		if opts.UploadIDMarker == "" {
+			query = query.Where(key+" > ?", opts.KeyMarker)
+		} else {
+			query = query.Where("("+key+" > ? OR ("+key+" = ? AND "+uploadID+" > ?))",
+				opts.KeyMarker, opts.KeyMarker, opts.UploadIDMarker)
+		}
+	}
+	// With a delimiter there can be arbitrarily many uploads in one entry.
+	if opts.Delimiter == "" {
+		query = query.Limit(opts.MaxUploads + 1)
+	}
+	rows, err := query.Order(key + " ASC, " + uploadID + " ASC").Rows()
+	if err != nil {
+		return MultipartUploadPage{}, fmt.Errorf("query pending multipart uploads: %w", err)
+	}
+	defer rows.Close()
+
+	var lastKey, lastUploadID, lastPrefix string
+	for rows.Next() {
+		var session UploadSession
+		if err := rows.Scan(&session.Key, &session.UploadID, &session.CreatedAt); err != nil {
+			return MultipartUploadPage{}, fmt.Errorf("scan pending multipart upload: %w", err)
+		}
+		// The query starts at Prefix in byte order, so the first nonmatch
+		// ends the literal range. No LIKE wildcards or escaping are involved.
+		suffix, ok := strings.CutPrefix(session.Key, opts.Prefix)
+		if !ok {
+			break
+		}
+		commonPrefix := ""
+		if opts.Delimiter != "" {
+			if i := strings.Index(suffix, opts.Delimiter); i >= 0 {
+				commonPrefix = session.Key[:len(opts.Prefix)+i+len(opts.Delimiter)]
+				if commonPrefix <= opts.KeyMarker || commonPrefix == lastPrefix {
+					continue
+				}
+			}
+		}
+		if len(page.Uploads)+len(page.CommonPrefixes) == opts.MaxUploads {
+			page.IsTruncated = true
+			page.NextKeyMarker, page.NextUploadIDMarker = lastKey, lastUploadID
+			break
+		}
+		if commonPrefix != "" {
+			page.CommonPrefixes = append(page.CommonPrefixes, commonPrefix)
+			lastKey, lastUploadID, lastPrefix = commonPrefix, "", commonPrefix
+		} else {
+			page.Uploads = append(page.Uploads, session)
+			lastKey, lastUploadID = session.Key, session.UploadID
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return MultipartUploadPage{}, fmt.Errorf("read pending multipart uploads: %w", err)
+	}
+	return page, nil
 }
 
 // GetPendingUploadSessions 获取正在进行中的上传会话
@@ -739,7 +857,7 @@ func (s *Service) ArchiveMonthlyStats(year, month int) error {
 
 	// 查询上个月及之前的所有归档数据，用于推算上月末的累计值
 	var lastMonthArchived []BucketMonthlyStats
-	lastMonthMap := make(map[string]int64) // bucket_name -> last_month_cumulative_a
+	lastMonthMap := make(map[string]int64)  // bucket_name -> last_month_cumulative_a
 	lastMonthMapB := make(map[string]int64) // bucket_name -> last_month_cumulative_b
 
 	if err := s.db.Where("year < ? OR (year = ? AND month <= ?)", lastYear, lastYear, lastMonth).

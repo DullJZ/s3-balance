@@ -175,7 +175,7 @@ func (h *S3Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, buc
 // handlePutObject 上传对象
 func (h *S3Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucketName string, key string) {
 	// Validate and spool streaming uploads before quota, mapping or backend work.
-	payload, failure := prepareUploadPayload(r)
+	payload, failure := h.prepareUploadPayload(r)
 	if failure != nil {
 		h.sendS3Error(w, failure.code, failure.message, key)
 		return

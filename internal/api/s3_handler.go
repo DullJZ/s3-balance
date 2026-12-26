@@ -112,6 +112,21 @@ func (h *S3Handler) IsVirtualHostRequest(r *http.Request) bool {
 }
 
 func (h *S3Handler) registerBucketRoutes(protected *mux.Router, pathStyle bool) {
+	for _, resource := range []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{"uploads", h.handleListMultipartUploads},
+		{"versioning", h.handleBucketVersioning},
+		{"object-lock", h.handleBucketObjectLock},
+	} {
+		match := func(r *http.Request, _ *mux.RouteMatch) bool { return r.URL.Query().Has(resource.name) }
+		if pathStyle {
+			protected.HandleFunc("", resource.handler).Methods(http.MethodGet).MatcherFunc(match)
+		}
+		protected.HandleFunc("/", resource.handler).Methods(http.MethodGet).MatcherFunc(match)
+	}
+
 	// Keep both /bucket and /bucket/ without redirects in path-style mode.
 	if pathStyle {
 		protected.HandleFunc("", h.handleDeleteObjects).Methods("POST").Queries("delete", "")
@@ -125,7 +140,6 @@ func (h *S3Handler) registerBucketRoutes(protected *mux.Router, pathStyle bool) 
 	// Multipart upload operations - must be registered before generic object operations
 	protected.HandleFunc("/{key:.*}", h.handleUploadPart).Methods("PUT").Queries("partNumber", "{partNumber:[0-9]+}", "uploadId", "{uploadId}")
 	protected.HandleFunc("/{key:.*}", h.handleMultipartUpload).Methods("POST").Queries("uploads", "")
-	protected.HandleFunc("/{key:.*}", h.handleListMultipartUploads).Methods("GET").Queries("uploads", "")
 	protected.HandleFunc("/{key:.*}", h.handleListMultipartParts).Methods("GET").Queries("uploadId", "{uploadId}")
 	protected.HandleFunc("/{key:.*}", h.handleCompleteMultipartUpload).Methods("POST").Queries("uploadId", "{uploadId}")
 	protected.HandleFunc("/{key:.*}", h.handleAbortMultipartUpload).Methods("DELETE").Queries("uploadId", "{uploadId}")

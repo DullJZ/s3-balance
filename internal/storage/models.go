@@ -66,9 +66,9 @@ func (BucketMonthlyStats) TableName() string {
 type VirtualBucketMapping struct {
 	ID                uint      `gorm:"primaryKey" json:"id"`
 	VirtualBucketName string    `gorm:"index;size:255;not null" json:"virtual_bucket_name"`
-	ObjectKey         string    `gorm:"index;size:512;not null" json:"object_key"`        // 虚拟对象key
+	ObjectKey         string    `gorm:"index;size:512;not null" json:"object_key"` // 虚拟对象key
 	RealBucketName    string    `gorm:"index;size:255;not null" json:"real_bucket_name"`
-	RealObjectKey     string    `gorm:"size:512;not null" json:"real_object_key"`          // 真实对象key
+	RealObjectKey     string    `gorm:"size:512;not null" json:"real_object_key"` // 真实对象key
 	CreatedAt         time.Time `gorm:"not null" json:"created_at"`
 	UpdatedAt         time.Time `gorm:"not null" json:"updated_at"`
 }
@@ -80,17 +80,18 @@ func (VirtualBucketMapping) TableName() string {
 
 // UploadSession 上传会话模型（用于跟踪分片上传）
 type UploadSession struct {
-	ID             uint           `gorm:"primaryKey" json:"id"`
-	UploadID       string         `gorm:"uniqueIndex;size:512;not null" json:"upload_id"` // 增加到512字符以支持长uploadID
-	Key            string         `gorm:"index;size:512;not null" json:"key"`
-	BucketName     string         `gorm:"index;size:255;not null" json:"bucket_name"`
-	CompletedParts int            `gorm:"not null;default:0" json:"completed_parts"`
-	Size           int64          `gorm:"not null;default:0" json:"size"`
-	Status         string         `gorm:"size:32;not null;default:'pending'" json:"status"` // pending, completed, aborted
-	ExpiresAt      time.Time      `gorm:"index" json:"expires_at"`
-	CreatedAt      time.Time      `json:"created_at"`
-	UpdatedAt      time.Time      `json:"updated_at"`
-	DeletedAt      gorm.DeletedAt `gorm:"index" json:"-"`
+	ID                uint           `gorm:"primaryKey" json:"id"`
+	UploadID          string         `gorm:"uniqueIndex;size:512;not null" json:"upload_id"` // 增加到512字符以支持长uploadID
+	Key               string         `gorm:"index;size:512;not null" json:"key"`
+	BucketName        string         `gorm:"index;size:255;not null" json:"bucket_name"`
+	VirtualBucketName *string        `gorm:"index;size:255" json:"virtual_bucket_name,omitempty"` // nil for legacy sessions with no verified owner
+	CompletedParts    int            `gorm:"not null;default:0" json:"completed_parts"`
+	Size              int64          `gorm:"not null;default:0" json:"size"`
+	Status            string         `gorm:"size:32;not null;default:'pending'" json:"status"` // pending, completed, aborted
+	ExpiresAt         time.Time      `gorm:"index" json:"expires_at"`
+	CreatedAt         time.Time      `json:"created_at"`
+	UpdatedAt         time.Time      `json:"updated_at"`
+	DeletedAt         gorm.DeletedAt `gorm:"index" json:"-"`
 }
 
 // TableName 指定表名

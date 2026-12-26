@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/DullJZ/s3-balance/internal/bucket"
+	"github.com/DullJZ/s3-balance/internal/storage"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -35,7 +36,7 @@ func (h *S3Handler) handleUploadPart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	payload, failure := prepareUploadPayload(r)
+	payload, failure := h.prepareUploadPayload(r)
 	if failure != nil {
 		h.sendS3Error(w, failure.code, failure.message, key)
 		return
@@ -227,7 +228,7 @@ func (h *S3Handler) handleMultipartUpload(w http.ResponseWriter, r *http.Request
 	uploadID := *createResp.UploadId
 
 	// 记录上传会话到数据库
-	if err := h.storage.RecordUploadSession(uploadID, key, targetBucket.Config.Name, 0); err != nil {
+	if err := h.storage.RecordBucketUploadSession(uploadID, key, targetBucket.Config.Name, bucketName, 0); err != nil {
 		log.Printf("Failed to record upload session for uploadID %s: %v", uploadID, err)
 		// 不影响主流程，继续处理
 	}
@@ -242,132 +243,65 @@ func (h *S3Handler) handleMultipartUpload(w http.ResponseWriter, r *http.Request
 	h.sendXMLResponse(w, http.StatusOK, result)
 }
 
-// handleListMultipartUploads 列出分片上传
+// handleListMultipartUploads lists only sessions owned by the requested virtual bucket.
 func (h *S3Handler) handleListMultipartUploads(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	// 解析查询参数
-	queryParams := r.URL.Query()
-	keyMarker := queryParams.Get("key-marker")
-	uploadIdMarker := queryParams.Get("upload-id-marker")
-	prefix := queryParams.Get("prefix")
-	delimiter := queryParams.Get("delimiter")
-	maxUploadsStr := queryParams.Get("max-uploads")
-	maxUploads := 1000
-	if maxUploadsStr != "" {
-		if m, err := strconv.Atoi(maxUploadsStr); err == nil && m > 0 {
-			maxUploads = m
-		}
-	}
-
-	// 检查请求的存储桶
+	bucketName := mux.Vars(r)["bucket"]
 	requestedBucket, ok := h.bucketManager.GetBucket(bucketName)
-	if !ok {
+	if !ok || !requestedBucket.IsVirtual() {
 		h.sendS3Error(w, "NoSuchBucket", "The specified bucket does not exist", bucketName)
 		return
 	}
 
-	var allUploads []Upload
-	var isTruncated bool
-
-	// 如果是虚拟存储桶，从数据库查询上传会话
-	if requestedBucket.IsVirtual() {
-		// 从数据库获取待处理的上传会话
-		sessions, err := h.storage.GetPendingUploadSessions(prefix, keyMarker, uploadIdMarker, maxUploads)
-		if err != nil {
-			log.Printf("Failed to get pending upload sessions: %v", err)
-			// 降级到遍历所有存储桶的方式
-			ctx := r.Context()
-			allBuckets := h.bucketManager.GetAllBuckets()
-			for _, realBucket := range allBuckets {
-				if realBucket.IsVirtual() {
-					continue
-				}
-
-				h.recordBackendOperation(realBucket, bucket.OperationTypeB)
-
-				// 列出每个真实存储桶的分片上传
-				listResp, err := realBucket.Client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{
-					Bucket:         aws.String(realBucket.Config.Name),
-					KeyMarker:      aws.String(keyMarker),
-					UploadIdMarker: aws.String(uploadIdMarker),
-					Prefix:         aws.String(prefix),
-					Delimiter:      aws.String(delimiter),
-					MaxUploads:     aws.Int32(int32(maxUploads)),
-				})
-				if err != nil {
-					log.Printf("Failed to list multipart uploads for bucket %s: %v", realBucket.Config.Name, err)
-					continue
-				}
-
-				// 将结果添加到列表中
-				for _, upload := range listResp.Uploads {
-					allUploads = append(allUploads, Upload{
-						Key:      aws.ToString(upload.Key),
-						UploadID: aws.ToString(upload.UploadId),
-						Initiator: Owner{
-							ID:          aws.ToString(upload.Initiator.ID),
-							DisplayName: aws.ToString(upload.Initiator.DisplayName),
-						},
-						Owner: Owner{
-							ID:          aws.ToString(upload.Owner.ID),
-							DisplayName: aws.ToString(upload.Owner.DisplayName),
-						},
-						StorageClass: string(upload.StorageClass),
-						Initiated:    aws.ToTime(upload.Initiated),
-					})
-				}
-			}
-		} else {
-			// 成功从数据库获取会话
-			if len(sessions) > maxUploads {
-				sessions = sessions[:maxUploads]
-				isTruncated = true
-			}
-
-			// 转换会话为Upload格式
-			for _, session := range sessions {
-				allUploads = append(allUploads, Upload{
-					Key:      session.Key,
-					UploadID: session.UploadID,
-					Initiator: Owner{
-						ID:          "s3-balance",
-						DisplayName: "S3 Balance User",
-					},
-					Owner: Owner{
-						ID:          "s3-balance",
-						DisplayName: "S3 Balance User",
-					},
-					StorageClass: "STANDARD",
-					Initiated:    session.CreatedAt,
-				})
-			}
+	q := r.URL.Query()
+	opts := storage.MultipartUploadListOptions{
+		Prefix:         q.Get("prefix"),
+		Delimiter:      q.Get("delimiter"),
+		KeyMarker:      q.Get("key-marker"),
+		UploadIDMarker: q.Get("upload-id-marker"),
+		MaxUploads:     storage.MaxMultipartUploads,
+	}
+	if q.Has("max-uploads") {
+		maxUploads, err := strconv.Atoi(q.Get("max-uploads"))
+		if err != nil || maxUploads < 0 {
+			h.sendS3Error(w, "InvalidArgument", "Invalid max-uploads", bucketName)
+			return
 		}
-	} else {
-		// 如果不是虚拟存储桶，拒绝客户端对真实存储桶的直接操作
-		h.sendS3Error(w, "NoSuchBucket", "The specified bucket does not exist", bucketName)
+		opts.MaxUploads = min(maxUploads, storage.MaxMultipartUploads)
+	}
+
+	page, err := h.storage.ListPendingMultipartUploads(r.Context(), bucketName, opts)
+	if err != nil {
+		log.Printf("Failed to list pending multipart uploads for bucket %s: %v", bucketName, err)
+		h.sendS3Error(w, "InternalError", "Failed to list multipart uploads", bucketName)
 		return
 	}
 
-	// 构建响应
 	result := ListMultipartUploadsResult{
-		Xmlns:          "http://s3.amazonaws.com/doc/2006-03-01/",
-		Bucket:         bucketName,
-		KeyMarker:      keyMarker,
-		UploadIdMarker: uploadIdMarker,
-		MaxUploads:     maxUploads,
-		IsTruncated:    isTruncated,
-		Uploads:        allUploads,
+		Xmlns:              "http://s3.amazonaws.com/doc/2006-03-01/",
+		Bucket:             bucketName,
+		Prefix:             opts.Prefix,
+		Delimiter:          opts.Delimiter,
+		KeyMarker:          opts.KeyMarker,
+		UploadIdMarker:     opts.UploadIDMarker,
+		NextKeyMarker:      page.NextKeyMarker,
+		NextUploadIdMarker: page.NextUploadIDMarker,
+		MaxUploads:         opts.MaxUploads,
+		IsTruncated:        page.IsTruncated,
 	}
-
-	// 如果有更多结果，设置下一个标记
-	if isTruncated && len(allUploads) > 0 {
-		lastUpload := allUploads[len(allUploads)-1]
-		result.NextKeyMarker = lastUpload.Key
-		result.NextUploadIdMarker = lastUpload.UploadID
+	owner := Owner{ID: "s3-balance", DisplayName: "S3 Balance User"}
+	for _, session := range page.Uploads {
+		result.Uploads = append(result.Uploads, Upload{
+			Key:          session.Key,
+			UploadID:     session.UploadID,
+			Initiator:    owner,
+			Owner:        owner,
+			StorageClass: "STANDARD",
+			Initiated:    session.CreatedAt,
+		})
 	}
-
+	for _, prefix := range page.CommonPrefixes {
+		result.CommonPrefixes = append(result.CommonPrefixes, CommonPrefix{Prefix: prefix})
+	}
 	h.sendXMLResponse(w, http.StatusOK, result)
 }
 

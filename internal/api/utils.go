@@ -41,7 +41,7 @@ func (h *S3Handler) sendS3Error(w http.ResponseWriter, code string, message stri
 
 	statusCode := http.StatusBadRequest
 	switch code {
-	case "NoSuchBucket", "NoSuchKey":
+	case "NoSuchBucket", "NoSuchKey", "ObjectLockConfigurationNotFoundError":
 		statusCode = http.StatusNotFound
 	case "BucketAlreadyExists":
 		statusCode = http.StatusConflict
