@@ -28,52 +28,27 @@ func NewService(db *gorm.DB) *Service {
 
 // RecordObject 记录对象信息
 func (s *Service) RecordObject(key, bucketName string, size int64, metadata map[string]string) error {
-	// 首先检查是否存在已删除的同名对象
-	var deletedObj Object
-	if err := s.db.Unscoped().Where("`key` = ?", key).Where("`deleted_at` IS NOT NULL").First(&deletedObj).Error; err == nil {
-		// 存在已删除的同名对象，永久删除它
-		if err := s.db.Unscoped().Delete(&deletedObj).Error; err != nil {
-			return fmt.Errorf("failed to permanently delete soft-deleted object: %w", err)
-		}
-	}
+	return s.RecordObjectWithETag(key, bucketName, size, metadata, "", "")
+}
 
-	obj := &Object{
-		Key:        key,
-		BucketName: bucketName,
-		Size:       size,
+// RecordObjectWithETag stores the backend's object identity and metadata.
+func (s *Service) RecordObjectWithETag(key, bucketName string, size int64, metadata map[string]string, etag, contentType string) error {
+	values := make(JSON, len(metadata))
+	for k, v := range metadata {
+		values[k] = v
 	}
-
-	if len(metadata) > 0 {
-		obj.Metadata = make(JSON)
-		for k, v := range metadata {
-			obj.Metadata[k] = v
-		}
-	} else {
-		obj.Metadata = make(JSON)
-	}
-
-	// 使用 Upsert（更新或插入）
-	result := s.db.Where("`key` = ?", key).Where("`deleted_at` IS NULL").FirstOrCreate(&obj)
+	obj := &Object{Key: key, BucketName: bucketName}
+	result := s.db.Where("`key` = ? AND bucket_name = ?", key, bucketName).Assign(map[string]interface{}{
+		"size":         size,
+		"metadata":     values,
+		"e_tag":        etag,
+		"content_type": contentType,
+	}).FirstOrCreate(obj)
 	if result.Error != nil {
 		return fmt.Errorf("failed to record object: %w", result.Error)
 	}
 
-	if result.RowsAffected == 0 {
-		// 对象已存在，更新它
-		updates := map[string]interface{}{
-			"bucket_name": bucketName,
-			"size":        size,
-			"metadata":    obj.Metadata,
-			"updated_at":  time.Now(),
-		}
-		if err := s.db.Model(&Object{}).Where("`key` = ?", key).Updates(updates).Error; err != nil {
-			return fmt.Errorf("failed to update object: %w", err)
-		}
-	}
-
-	// 更新存储桶统计
 	s.updateBucketStats(bucketName)
-
 	return nil
 }
 
@@ -91,8 +66,17 @@ func (s *Service) FindObjectBucket(key string) (string, error) {
 
 // GetObjectInfo 获取对象信息
 func (s *Service) GetObjectInfo(key string) (*Object, error) {
+	return getObjectInfo(s.db, key)
+}
+
+// GetObjectInfoInBucket retrieves metadata for a physical bucket/key pair.
+func (s *Service) GetObjectInfoInBucket(key, bucketName string) (*Object, error) {
+	return getObjectInfo(s.db.Where("bucket_name = ?", bucketName), key)
+}
+
+func getObjectInfo(db *gorm.DB, key string) (*Object, error) {
 	var obj Object
-	if err := s.db.Where("`key` = ?", key).First(&obj).Error; err != nil {
+	if err := db.Where("`key` = ?", key).First(&obj).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
 			return nil, fmt.Errorf("object not found: %s", key)
 		}

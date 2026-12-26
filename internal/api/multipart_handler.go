@@ -35,10 +35,17 @@ func (h *S3Handler) handleUploadPart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 获取内容长度
-	contentLength := r.ContentLength
-	if contentLength < 0 {
-		h.sendS3Error(w, "MissingContentLength", "Content-Length header is required", key)
+	payload, failure := prepareUploadPayload(r)
+	if failure != nil {
+		h.sendS3Error(w, failure.code, failure.message, key)
+		return
+	}
+	defer payload.cleanup()
+	contentLength := payload.length
+
+	partNum, err := strconv.Atoi(partNumber)
+	if err != nil || partNum < 1 || partNum > 10000 {
+		h.sendS3Error(w, "InvalidArgument", "Invalid part number", key)
 		return
 	}
 
@@ -86,13 +93,12 @@ func (h *S3Handler) handleUploadPart(w http.ResponseWriter, r *http.Request) {
 		currentSize = 0
 	}
 
-	projectedSize := currentSize + contentLength
 	availableSpace := targetBucket.GetAvailableSpace()
-	if projectedSize > availableSpace {
+	if contentLength > availableSpace || currentSize > availableSpace-contentLength {
 		// 空间不足，自动中止后端分片上传
 		log.Printf("Upload would exceed bucket capacity for key %s, aborting multipart upload. Current: %d bytes, Part: %d bytes, Available: %d bytes",
 			key, currentSize, contentLength, availableSpace)
-		h.abortMultipartUploadInternal(targetBucket, key, uploadID)
+		h.abortMultipartUploadInternal(r.Context(), targetBucket, key, uploadID)
 
 		h.sendS3Error(w, "EntityTooLarge",
 			fmt.Sprintf("Upload would exceed bucket capacity. Current: %d bytes, Part: %d bytes, Available: %d bytes",
@@ -100,14 +106,7 @@ func (h *S3Handler) handleUploadPart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 转换partNumber为整数
-	partNum, err := strconv.Atoi(partNumber)
-	if err != nil {
-		h.sendS3Error(w, "InvalidArgument", "Invalid part number", key)
-		return
-	}
-
-	// 生成预签名上传分片URL
+	// Generate the backend presign separately from the client's signing envelope.
 	presignClient := s3.NewPresignClient(targetBucket.Client)
 	uploadPartInput := &s3.UploadPartInput{
 		Bucket:     aws.String(targetBucket.Config.Name),
@@ -116,7 +115,7 @@ func (h *S3Handler) handleUploadPart(w http.ResponseWriter, r *http.Request) {
 		PartNumber: aws.Int32(int32(partNum)),
 	}
 
-	presignRequest, err := presignClient.PresignUploadPart(context.Background(), uploadPartInput, func(opts *s3.PresignOptions) {
+	presignRequest, err := presignClient.PresignUploadPart(r.Context(), uploadPartInput, func(opts *s3.PresignOptions) {
 		opts.Expires = 15 * time.Minute
 	})
 	if err != nil {
@@ -125,17 +124,10 @@ func (h *S3Handler) handleUploadPart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 使用反向代理上传分片到真实预签名URL
-	req, err := http.NewRequest("PUT", presignRequest.URL, r.Body)
+	req, err := payload.backendRequest(r.Context(), presignRequest.Method, presignRequest.URL, r.Header, presignRequest.SignedHeader)
 	if err != nil {
 		h.sendS3Error(w, "InternalError", "Failed to create upload part request", key)
 		return
-	}
-
-	// 设置必要的头
-	req.ContentLength = contentLength
-	if ct := r.Header.Get("Content-Type"); ct != "" {
-		req.Header.Set("Content-Type", ct)
 	}
 
 	// 执行上传
@@ -149,11 +141,7 @@ func (h *S3Handler) handleUploadPart(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		// 从响应中获取ETag并返回给客户端
-		etag := resp.Header.Get("ETag")
-		if etag != "" {
-			w.Header().Set("ETag", etag)
-		}
+		copyUploadResultHeaders(w.Header(), resp.Header, payload)
 
 		// 更新上传会话的分片数和累积大小
 		session, err := h.storage.GetUploadSession(uploadID)
@@ -173,7 +161,7 @@ func (h *S3Handler) handleUploadPart(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	} else {
 		// 读取错误响应体以获取详细信息
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		log.Printf("Upload part failed with status %d: %s", resp.StatusCode, string(body))
 		h.sendS3Error(w, "InternalError", fmt.Sprintf("Upload part failed with status %d", resp.StatusCode), key)
 	}
@@ -218,11 +206,19 @@ func (h *S3Handler) handleMultipartUpload(w http.ResponseWriter, r *http.Request
 	h.recordBackendOperation(targetBucket, bucket.OperationTypeA)
 
 	// 初始化分片上传
-	ctx := context.Background()
-	createResp, err := targetBucket.Client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
-		Bucket: aws.String(targetBucket.Config.Name),
-		Key:    aws.String(key),
-	})
+	ctx := r.Context()
+	createInput := &s3.CreateMultipartUploadInput{
+		Bucket:   aws.String(targetBucket.Config.Name),
+		Key:      aws.String(key),
+		Metadata: transferMetadata(r.Header),
+	}
+	if contentType := r.Header.Get("Content-Type"); contentType != "" {
+		createInput.ContentType = aws.String(contentType)
+	}
+	if contentEncoding := r.Header.Get("Content-Encoding"); contentEncoding != "" {
+		createInput.ContentEncoding = aws.String(contentEncoding)
+	}
+	createResp, err := targetBucket.Client.CreateMultipartUpload(ctx, createInput)
 	if err != nil {
 		h.sendS3Error(w, "InternalError", "Failed to initiate multipart upload", key)
 		return
@@ -282,7 +278,7 @@ func (h *S3Handler) handleListMultipartUploads(w http.ResponseWriter, r *http.Re
 		if err != nil {
 			log.Printf("Failed to get pending upload sessions: %v", err)
 			// 降级到遍历所有存储桶的方式
-			ctx := context.Background()
+			ctx := r.Context()
 			allBuckets := h.bucketManager.GetAllBuckets()
 			for _, realBucket := range allBuckets {
 				if realBucket.IsVirtual() {
@@ -420,7 +416,7 @@ func (h *S3Handler) handleListMultipartParts(w http.ResponseWriter, r *http.Requ
 					continue
 				}
 				// 尝试列出分片，如果成功则说明上传在这个桶中
-				ctx := context.Background()
+				ctx := r.Context()
 				h.recordBackendOperation(realBucket, bucket.OperationTypeB)
 				_, err := realBucket.Client.ListParts(ctx, &s3.ListPartsInput{
 					Bucket:           aws.String(realBucket.Config.Name),
@@ -454,7 +450,7 @@ func (h *S3Handler) handleListMultipartParts(w http.ResponseWriter, r *http.Requ
 
 	// 列出分片
 	h.recordBackendOperation(targetBucket, bucket.OperationTypeB)
-	ctx := context.Background()
+	ctx := r.Context()
 	listResp, err := targetBucket.Client.ListParts(ctx, &s3.ListPartsInput{
 		Bucket:           aws.String(targetBucket.Config.Name),
 		Key:              aws.String(key),
@@ -567,7 +563,7 @@ func (h *S3Handler) handleCompleteMultipartUpload(w http.ResponseWriter, r *http
 			// 空间不足，自动中止后端分片上传
 			log.Printf("Upload size exceeds bucket capacity for key %s, aborting multipart upload. Total: %d bytes, Available: %d bytes",
 				key, totalSize, availableSpace)
-			h.abortMultipartUploadInternal(targetBucket, key, uploadID)
+			h.abortMultipartUploadInternal(r.Context(), targetBucket, key, uploadID)
 
 			h.sendS3Error(w, "EntityTooLarge",
 				fmt.Sprintf("Upload size exceeds bucket capacity. Total: %d bytes, Available: %d bytes",
@@ -577,7 +573,7 @@ func (h *S3Handler) handleCompleteMultipartUpload(w http.ResponseWriter, r *http
 	}
 
 	// 完成分片上传
-	ctx := context.Background()
+	ctx := r.Context()
 	h.recordBackendOperation(targetBucket, bucket.OperationTypeA)
 	sort.SliceStable(completeReq.Parts, func(i, j int) bool {
 		return completeReq.Parts[i].PartNumber < completeReq.Parts[j].PartNumber
@@ -615,31 +611,41 @@ func (h *S3Handler) handleCompleteMultipartUpload(w http.ResponseWriter, r *http
 		Location: "/" + bucketName + "/" + key, // 返回虚拟存储桶路径
 		Bucket:   bucketName,                   // 返回虚拟存储桶名称
 		Key:      key,
-		ETag:     *completeResp.ETag,
+		ETag:     aws.ToString(completeResp.ETag),
 	}
 
-	// 获取完成上传后的对象大小
-	var objectSize int64
+	// Use the measured part total if the backend HEAD is unavailable.
+	objectSize := totalSize
+	var contentType string
+	var metadata map[string]string
 	h.recordBackendOperation(targetBucket, bucket.OperationTypeB)
 	headResp, err := targetBucket.Client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(targetBucket.Config.Name),
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		// 如果获取大小失败，记录警告但不影响响应
 		log.Printf("Warning: Failed to get object size after multipart upload for key %s: %v", key, err)
-		objectSize = 0
-	} else if headResp.ContentLength != nil {
-		objectSize = *headResp.ContentLength
+	} else {
+		if headResp.ContentLength != nil {
+			objectSize = *headResp.ContentLength
+		}
+		contentType = aws.ToString(headResp.ContentType)
+		metadata = headResp.Metadata
+		if result.ETag == "" {
+			result.ETag = aws.ToString(headResp.ETag)
+		}
 	}
 
-	// 记录对象元数据（使用实际大小）
-	h.storage.RecordObject(key, targetBucket.Config.Name, objectSize, nil)
-
-	// 更新存储桶使用量
-	if objectSize > 0 {
-		targetBucket.UpdateUsedSize(objectSize)
+	var oldSize int64
+	if obj, err := h.storage.GetObjectInfoInBucket(key, targetBucket.Config.Name); err == nil {
+		oldSize = obj.Size
 	}
+	if err := h.storage.RecordObjectWithETag(key, targetBucket.Config.Name, objectSize, metadata, result.ETag, contentType); err != nil {
+		log.Printf("Failed to record completed multipart object %s: %v", key, err)
+		h.sendS3Error(w, "InternalError", "Failed to record completed multipart object", key)
+		return
+	}
+	targetBucket.UpdateUsedSize(objectSize - oldSize)
 
 	// 更新上传会话状态为已完成
 	if err := h.storage.UpdateUploadSession(uploadID, len(completeReq.Parts), "completed"); err != nil {
@@ -667,9 +673,8 @@ func getAPIError(err error) (smithy.APIError, bool) {
 }
 
 // abortMultipartUploadInternal 内部方法：向后端S3发送中止分片上传请求
-func (h *S3Handler) abortMultipartUploadInternal(targetBucket *bucket.BucketInfo, key, uploadID string) error {
+func (h *S3Handler) abortMultipartUploadInternal(ctx context.Context, targetBucket *bucket.BucketInfo, key, uploadID string) error {
 	h.recordBackendOperation(targetBucket, bucket.OperationTypeA)
-	ctx := context.Background()
 	_, err := targetBucket.Client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
 		Bucket:   aws.String(targetBucket.Config.Name),
 		Key:      aws.String(key),
@@ -728,7 +733,7 @@ func (h *S3Handler) handleAbortMultipartUpload(w http.ResponseWriter, r *http.Re
 	}
 
 	// 中止分片上传
-	ctx := context.Background()
+	ctx := r.Context()
 	h.recordBackendOperation(targetBucket, bucket.OperationTypeA)
 	_, err := targetBucket.Client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
 		Bucket:   aws.String(targetBucket.Config.Name),

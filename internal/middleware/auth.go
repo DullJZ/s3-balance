@@ -49,21 +49,22 @@ func S3Signature(cfg S3SignatureConfig) func(http.Handler) http.Handler {
 				return
 			}
 
-			// 如果配置了签名验证的Host，覆盖请求的Host
+			// A configured host override affects verification only, never routing or logs.
+			verificationRequest := r
 			if cfg.SignatureHost != nil {
 				if signatureHost := cfg.SignatureHost(); signatureHost != "" {
-					r.Host = signatureHost
+					verificationRequest = r.WithContext(r.Context())
+					verificationRequest.Host = signatureHost
 				}
 			}
 
-			result, err := verifier.Verify(r.Context(), r)
+			_, err := verifier.Verify(r.Context(), verificationRequest)
 			if err != nil {
 				invokeOnError(w, r, cfg, "SignatureDoesNotMatch", err.Error())
 				return
 			}
-
-			// Store verification result in context for potential use by handlers
-			_ = result
+			// Verification can read and replace the body.
+			r.Body = verificationRequest.Body
 
 			next.ServeHTTP(w, r)
 		})

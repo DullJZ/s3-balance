@@ -72,17 +72,53 @@ func (h *S3Handler) initSettings(accessKey, secretKey string, proxyMode, authReq
 
 // RegisterS3Routes 注册S3兼容的路由
 func (h *S3Handler) RegisterS3Routes(router *mux.Router) {
-	// 公共路由（不需要认证）
+	// Resolve bucket hosts before the public service root and path-style routes.
+	// Host-style routes match the request's original path, so signature validation
+	// sees the same host, path, and query that the client signed.
+	hostRoutes := router.MatcherFunc(func(r *http.Request, match *mux.RouteMatch) bool {
+		bucketName := h.virtualHostBucket(r)
+		if bucketName == "" {
+			return false
+		}
+		match.Vars = map[string]string{"bucket": bucketName}
+		return true
+	}).Subrouter()
+	h.registerBucketRoutes(hostRoutes, false)
+	// Never reinterpret a recognized host-style request as path-style.
+	hostRoutes.NewRoute().Handler(http.NotFoundHandler())
+
 	router.HandleFunc("/", h.handleListBuckets).Methods("GET")
 	router.HandleFunc("/", h.handleOptions).Methods("OPTIONS")
+	h.registerBucketRoutes(router.PathPrefix("/{bucket}").Subrouter(), true)
+}
 
-	// 带认证/虚拟主机的路由
-	protected := router.NewRoute().PathPrefix("/{bucket}").Subrouter()
-	// 注意：不使用 StrictSlash(true) 以避免 301 重定向，兼容WinSCP
+func (h *S3Handler) virtualHostBucket(r *http.Request) string {
+	cfg := middleware.VirtualHostConfig{
+		Enabled: h.virtualHostEnabled,
+		BucketExists: func(name string) bool {
+			if h.bucketManager == nil {
+				return false
+			}
+			_, ok := h.bucketManager.GetBucket(name)
+			return ok
+		},
+	}
+	return cfg.ResolveBucket(r.Host)
+}
 
-	// Bucket operations
-	protected.HandleFunc("", h.handleBucketOperations).Methods("GET", "HEAD", "PUT", "DELETE")
-	protected.HandleFunc("", h.handleOptions).Methods("OPTIONS")
+// IsVirtualHostRequest lets callers keep global routes off bucket hostnames.
+func (h *S3Handler) IsVirtualHostRequest(r *http.Request) bool {
+	return h.virtualHostBucket(r) != ""
+}
+
+func (h *S3Handler) registerBucketRoutes(protected *mux.Router, pathStyle bool) {
+	// Keep both /bucket and /bucket/ without redirects in path-style mode.
+	if pathStyle {
+		protected.HandleFunc("", h.handleDeleteObjects).Methods("POST").Queries("delete", "")
+		protected.HandleFunc("", h.handleBucketOperations).Methods("GET", "HEAD", "PUT", "DELETE")
+		protected.HandleFunc("", h.handleOptions).Methods("OPTIONS")
+	}
+	protected.HandleFunc("/", h.handleDeleteObjects).Methods("POST").Queries("delete", "")
 	protected.HandleFunc("/", h.handleBucketOperations).Methods("GET", "HEAD", "PUT", "DELETE")
 	protected.HandleFunc("/", h.handleOptions).Methods("OPTIONS")
 
@@ -100,13 +136,6 @@ func (h *S3Handler) RegisterS3Routes(router *mux.Router) {
 
 	// 添加中间件
 	protected.Use(h.accessLogMiddleware)
-	protected.Use(middleware.VirtualHost(middleware.VirtualHostConfig{
-		Enabled: h.virtualHostEnabled,
-		BucketExists: func(name string) bool {
-			_, ok := h.bucketManager.GetBucket(name)
-			return ok
-		},
-	}))
 	protected.Use(middleware.S3Signature(middleware.S3SignatureConfig{
 		Required:      h.authRequired,
 		Credentials:   h.credentials,

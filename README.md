@@ -2,11 +2,11 @@
 
 中文 | [English](./README_EN.md)
 
-S3 Balance 是一个用 Go 编写的 S3 兼容负载均衡器，可在多套对象存储之间自动选择最佳目标桶，向上提供完整 S3 API。项目支持多种后端（AWS S3、MinIO、OSS 等）、可插拔负载策略、健康检查与统计采集、代理/重定向两种传输模式，以及简易认证和虚拟主机访问。
+S3 Balance 是一个用 Go 编写的 S3 兼容负载均衡器，可在多套对象存储之间自动选择目标桶，对客户端提供统一的 S3 入口。项目支持多种后端（AWS S3、MinIO、OSS 等）、可插拔负载策略、健康检查与统计采集、代理/重定向两种传输模式，以及 SigV4 认证和虚拟主机访问。
 
 ## 关键特性
 
-- **标准 S3 API**：桶与对象操作、分片上传、预签名 URL 均与原生 S3 一致。
+- **S3 兼容 API**：支持常用桶与对象操作、分片上传和 SigV4 预签名请求，不是 AWS S3 全量 API 的替代。
 - **多桶调度**：支持轮询、剩余空间、加权和一致性哈希等策略，可热切换。
 - **健康监控**：周期性探活与容量统计，Prometheus 指标暴露在 `/metrics`。
 - **虚拟桶映射**：对外只暴露虚拟桶名称，真实桶在后端透明调度。
@@ -94,7 +94,9 @@ go build -o s3-balance cmd/s3-balance/main.go
 ## API & 测试
 
 - 默认监听 `http://localhost:8080`，支持 `GET /health` 健康检查、`GET /metrics` 指标（配置 `metrics.token` 后需携带 `Authorization: Bearer <token>`）。
-- 可使用 AWS CLI、s3cmd、MinIO Client 或 `python3 test_virtual_bucket_s3.py` 验证兼容性；脚本运行前需修改 endpoint 与凭据。
+- 可使用 AWS CLI、s3cmd、MinIO Client 或 `python3 scripts/test_virtual_bucket_s3.py` 验证兼容性；脚本运行前需修改 endpoint 与凭据。
+- 推荐使用 SigV4、路径风格和 `s3api.proxy_mode: true`。重定向模式要求客户端能跟随下载重定向并访问后端。
+- 流式上传支持 `STREAMING-UNSIGNED-PAYLOAD-TRAILER` 的标准校验和；请求仍按 `auth_required` 配置进行 SigV4 校验。网关先将解码数据写入临时文件并验证校验和（单请求最多 5 GiB），其他 `aws-chunked` 签名变体不会被当成普通对象写入。运行环境应为临时目录预留磁盘空间。
 
 ## 项目结构
 

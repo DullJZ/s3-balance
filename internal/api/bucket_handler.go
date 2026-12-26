@@ -1,7 +1,6 @@
 package api
 
 import (
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -65,6 +64,10 @@ func (h *S3Handler) handleBucketOperations(w http.ResponseWriter, r *http.Reques
 
 	switch r.Method {
 	case "GET":
+		if r.URL.Query().Has("location") {
+			h.handleGetBucketLocation(w, bucketName)
+			return
+		}
 		h.handleListObjects(w, r, bucketName)
 	case "HEAD":
 		h.handleHeadBucket(w, r, bucketName)
@@ -73,6 +76,17 @@ func (h *S3Handler) handleBucketOperations(w http.ResponseWriter, r *http.Reques
 	case "DELETE":
 		h.handleDeleteBucket(w, r, bucketName)
 	}
+}
+
+func (h *S3Handler) handleGetBucketLocation(w http.ResponseWriter, bucketName string) {
+	bucket, ok := h.bucketManager.GetBucket(bucketName)
+	if !ok || !bucket.IsVirtual() {
+		h.sendS3Error(w, "NoSuchBucket", "The specified bucket does not exist", bucketName)
+		return
+	}
+	// Virtual buckets can span physical regions; the standard empty location
+	// value represents the service's default (us-east-1), not a backend region.
+	h.sendXMLResponse(w, http.StatusOK, LocationConstraint{Xmlns: s3Namespace})
 }
 
 // handleListObjects 列出存储桶中的对象
@@ -86,7 +100,14 @@ func (h *S3Handler) handleListObjects(w http.ResponseWriter, r *http.Request, bu
 
 	// 如果是虚拟存储桶，列出虚拟存储桶中的对象
 	if bucket.IsVirtual() {
-		h.handleListObjectsForVirtualBucket(w, r, bucketName)
+		switch r.URL.Query().Get("list-type") {
+		case "":
+			h.handleListObjectsForVirtualBucket(w, r, bucketName)
+		case "2":
+			h.handleListObjectsV2(w, r, bucketName)
+		default:
+			h.sendS3Error(w, "InvalidArgument", "Unsupported list-type", bucketName)
+		}
 		return
 	}
 
@@ -104,13 +125,12 @@ func (h *S3Handler) handleListObjectsForVirtualBucket(w http.ResponseWriter, r *
 
 	maxKeys := 1000
 	if maxKeysStr != "" {
-		if mk, err := strconv.Atoi(maxKeysStr); err == nil {
+		if mk, err := strconv.Atoi(maxKeysStr); err == nil && mk >= 0 {
 			maxKeys = mk
 		}
 	}
 
-	// 从存储服务获取虚拟存储桶中的对象
-	objects, err := h.storage.GetVirtualBucketObjects(bucketName)
+	objects, err := h.storage.ListMappedObjects(bucketName)
 	if err != nil {
 		h.sendS3Error(w, "InternalError", "Failed to list virtual bucket objects", bucketName)
 		return
@@ -170,8 +190,9 @@ func (h *S3Handler) handleListObjectsForVirtualBucket(w http.ResponseWriter, r *
 		result.Contents = append(result.Contents, ObjectInfo{
 			Key:          obj.Key,
 			LastModified: obj.UpdatedAt,
-			ETag:         fmt.Sprintf("\"%x\"", obj.ID),
+			ETag:         listingETag(obj),
 			Size:         obj.Size,
+			Owner:        &Owner{},
 		})
 	}
 

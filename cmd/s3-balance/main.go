@@ -132,8 +132,13 @@ func main() {
 		log.Println("Components updated successfully")
 	})
 
-	// 设置路由
+	// 设置路由；虚拟桶域名下的路径均属于 S3 对象，不交给管理端点。
 	router := mux.NewRouter()
+	serviceRoute := func() *mux.Route {
+		return router.NewRoute().MatcherFunc(func(r *http.Request, _ *mux.RouteMatch) bool {
+			return !s3Handler.IsVirtualHostRequest(r)
+		})
+	}
 
 	// 添加指标端点
 	if cfg.Metrics.Enabled {
@@ -141,7 +146,7 @@ func main() {
 		if cfg.Metrics.Token != "" {
 			metricsHandler = middleware.TokenAuthMiddleware(cfg.Metrics.Token)(metricsHandler)
 		}
-		router.Path(cfg.Metrics.Path).Handler(metricsHandler)
+		serviceRoute().Path(cfg.Metrics.Path).Handler(metricsHandler)
 		log.Printf(
 			"Metrics server enabled at %s (auth required: %t)",
 			cfg.Metrics.Path,
@@ -157,7 +162,7 @@ func main() {
 		statsHandler := api.NewStatsHandler(storageService)
 
 		// 创建子路由器并应用中间件
-		apiRouter := router.PathPrefix("/api").Subrouter()
+		apiRouter := serviceRoute().PathPrefix("/api").Subrouter()
 		apiRouter.Use(corsMiddleware) // 先应用 CORS 中间件，处理 OPTIONS 预检请求
 		apiRouter.Use(middleware.TokenAuthMiddleware(cfg.API.Token))
 		adminHandler.RegisterRoutes(apiRouter)
@@ -172,7 +177,7 @@ func main() {
 		log.Fatalf("Failed to load embedded web UI: %v", err)
 	}
 	webHandler := web.NewHandler(distSubFS)
-	router.PathPrefix("/web").Handler(http.StripPrefix("/web", webHandler))
+	serviceRoute().PathPrefix("/web").Handler(http.StripPrefix("/web", webHandler))
 	log.Println("Web UI available at /web")
 
 	// 运行在S3兼容模式

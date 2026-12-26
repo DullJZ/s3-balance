@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/DullJZ/s3-balance/internal/config"
@@ -82,17 +84,42 @@ func Initialize(cfg *config.DatabaseConfig) error {
 
 // connectSQLite 连接SQLite数据库（使用modernc.org/sqlite，支持非CGO）
 func connectSQLite(dsn string, gormConfig *gorm.Config) (*gorm.DB, error) {
-	// 创建数据目录（如果不存在）
-	dir := filepath.Dir(dsn)
-	if dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return nil, fmt.Errorf("failed to create database directory: %w", err)
+	path, rawQuery, _ := strings.Cut(dsn, "?")
+	query, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("invalid SQLite DSN query: %w", err)
+	}
+	if strings.HasPrefix(path, "file:") {
+		uri, err := url.Parse(path)
+		if err != nil {
+			return nil, fmt.Errorf("invalid SQLite file URI: %w", err)
+		}
+		path = uri.Path
+		if uri.Opaque != "" {
+			path, err = url.PathUnescape(uri.Opaque)
+			if err != nil {
+				return nil, fmt.Errorf("invalid SQLite file path: %w", err)
+			}
 		}
 	}
+	if path != "" && path != ":memory:" && query.Get("mode") != "memory" {
+		if dir := filepath.Dir(path); dir != "." {
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				return nil, fmt.Errorf("failed to create database directory: %w", err)
+			}
+		}
 
-	// 添加SQLite特定参数
-	if dsn != ":memory:" {
-		dsn = fmt.Sprintf("%s?_journal_mode=WAL&_timeout=5000&_synchronous=NORMAL&_cache_size=10000", dsn)
+		// modernc uses repeated _pragma values, not the go-sqlite3 DSN aliases.
+		if query.Get("mode") != "ro" && query.Get("immutable") != "1" {
+			addSQLitePragma(query, "journal_mode", "WAL")
+		}
+		addSQLitePragma(query, "busy_timeout", "5000")
+		addSQLitePragma(query, "synchronous", "NORMAL")
+		addSQLitePragma(query, "cache_size", "10000")
+	}
+	if encoded := query.Encode(); encoded != "" {
+		base, _, _ := strings.Cut(dsn, "?")
+		dsn = base + "?" + encoded
 	}
 
 	// 使用modernc.org/sqlite驱动（纯Go实现，无需CGO）
@@ -102,7 +129,20 @@ func connectSQLite(dsn string, gormConfig *gorm.Config) (*gorm.DB, error) {
 	}
 
 	return gorm.Open(dialector, gormConfig)
-} // connectMySQL 连接MySQL数据库
+}
+
+func addSQLitePragma(query url.Values, name, value string) {
+	for _, pragma := range query["_pragma"] {
+		current, _, _ := strings.Cut(pragma, "(")
+		current, _, _ = strings.Cut(current, "=")
+		if strings.EqualFold(strings.TrimSpace(current), name) {
+			return
+		}
+	}
+	query.Add("_pragma", name+"("+value+")")
+}
+
+// connectMySQL 连接MySQL数据库
 func connectMySQL(dsn string, gormConfig *gorm.Config) (*gorm.DB, error) {
 	// MySQL DSN示例: user:password@tcp(localhost:3306)/dbname?charset=utf8mb4&parseTime=True&loc=Local
 
