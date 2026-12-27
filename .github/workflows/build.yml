@@ -4,11 +4,83 @@ on:
   push:
     branches:
       - main
+  pull_request:
   workflow_dispatch:
 
 jobs:
+  test:
+    name: Go checks and desktop replay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+    - name: Check out repository
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+
+    # The test runner has its own checkout. Publish jobs download the real UI separately.
+    - name: Create test-only embed fixture
+      run: |
+        mkdir -p internal/webui/dist
+        printf '%s\n' '<!doctype html><title>CI test fixture</title>' > internal/webui/dist/index.html
+
+    - name: Run Go tests
+      run: go test ./...
+
+    - name: Run Go vet
+      run: go vet ./...
+
+    - name: Replay desktop client requests against Silo
+      shell: bash
+      run: |
+        # Release asset SHA-256 from pgsty/silo, pinned to the tested Linux amd64 build.
+        release=RELEASE.2026-12-16T00-00-00Z
+        asset=silo_20261216000000.0.0_linux_amd64.tar.gz
+        checksum=48145b42e519e1e0e60335e84780b490597825ca72c9ba324dc8e90cacbf61e5
+        work=$(mktemp -d)
+        cleanup() {
+          status=$?
+          if [[ -n ${silo_pid:-} ]]; then
+            kill "$silo_pid" 2>/dev/null || true
+            wait "$silo_pid" 2>/dev/null || true
+          fi
+          if [[ $status != 0 && -f $work/silo.log ]]; then
+            cat "$work/silo.log"
+          fi
+          rm -rf "$work"
+        }
+        trap cleanup EXIT
+
+        mkdir "$work/download" "$work/bin" "$work/data" "$work/certs"
+        curl -fsSL --retry 3 --max-time 120 -o "$work/download/$asset" \
+          "https://github.com/pgsty/silo/releases/download/$release/$asset"
+        printf '%s  %s\n' "$checksum" "$work/download/$asset" | sha256sum --check
+        tar -xzf "$work/download/$asset" -C "$work/bin" silo
+
+        endpoint=http://127.0.0.1:19380
+        MINIO_ROOT_USER=test MINIO_ROOT_PASSWORD=test-secret MINIO_BROWSER=off \
+          "$work/bin/silo" server --address 127.0.0.1:19380 --certs-dir "$work/certs" "$work/data" \
+          >"$work/silo.log" 2>&1 &
+        silo_pid=$!
+        curl -fsS --noproxy '*' --retry 20 --retry-connrefused --retry-delay 1 \
+          --retry-max-time 25 --max-time 2 "$endpoint/minio/health/live" >/dev/null
+        curl -fsS --noproxy '*' --max-time 10 --aws-sigv4 'aws:amz:us-east-1:s3' \
+          --user 'test:test-secret' --request PUT --data '' "$endpoint/physical"
+        S3_BALANCE_DESKTOP_TEST_BACKEND="$endpoint" \
+          go test -count=1 -v ./internal/api -run '^TestDesktopClientReplay'
+
   build-docker:
     name: Build and Publish Docker Image
+    needs: test
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
 
     steps:
@@ -67,6 +139,8 @@ jobs:
 
   build-binary:
     name: Build and Release Binary
+    needs: test
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
 
     steps:

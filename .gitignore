@@ -53,6 +53,6 @@ CLAUDE.md
 docs/
 
 # Generated files
-s3-balance
+/s3-balance
 
 dist/
