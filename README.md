@@ -11,7 +11,7 @@ S3 Balance 是一个用 Go 编写的 S3 兼容负载均衡器，可在多套对�
 - **健康监控**：周期性探活与容量统计，Prometheus 指标暴露在 `/metrics`。
 - **虚拟桶映射**：对外只暴露虚拟桶名称，真实桶在后端透明调度。
 - **代理或重定向模式**：可选择由服务转发数据，或返回302重定向让客户端直连。
-- **SigV4 认证**：配置 `s3api.auth_required` 后，通过 `github.com/DullJZ/s3-validate` 校验 AWS Signature Version 4 请求。
+- **S3 签名认证**：启用 `s3api.auth_required` 后，由 [s3-validate](https://github.com/DullJZ/s3-validate) 校验 SigV4 请求，也可按需启用 SigV2。SigV4 Header 签名默认允许 5 分钟时间偏差，预签名请求按 `X-Amz-Expires` 到期。
 
 ## 快速开始
 
@@ -89,7 +89,9 @@ go build -o s3-balance cmd/s3-balance/main.go
 - `buckets`：列出真实与虚拟桶。`virtual: true` 的条目会对外暴露，真实桶为 `virtual: false`。可设置 `path_style` 与 `max_size`。
 - `balancer`：策略 (`round-robin`|`least-space`|`weighted`)、健康检查周期、重试次数与延迟。
 - `metrics`：是否启用 Prometheus 指标、路径与可选抓取 Token。
-- `s3api`：Access/Secret Key、`proxy_mode`（true=服务代理，false=重定向）、`auth_required`（SigV4 校验）、`virtual_host`（Host-style 路由）。
+- `s3api`：Access/Secret Key、`proxy_mode`（true=服务代理，false=重定向）、`auth_required`（默认仅校验 SigV4）、`virtual_host`（Host-style 路由）。
+
+**旧版 S3 SigV2 入站验签默认关闭。** 如需兼容旧客户端，请同时设置 `s3api.auth_required: true` 和 `s3api.allow_sigv2: true`。SigV2 的 `Authorization` 请求头签名使用 `Date` 或 `x-amz-date`；预签名 URL 的 `Expires` 是以秒为单位的绝对 Unix 时间戳。SigV4 验签失败后不会回退到 SigV2。SigV2 验签不校验请求体。
 
 ## API & 测试
 

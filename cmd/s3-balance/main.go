@@ -98,18 +98,13 @@ func main() {
 	defer monthlyArchiver.Stop()
 
 	// 创建S3兼容API处理器
-	s3Handler := api.NewS3Handler(
+	s3Handler := api.NewS3HandlerWithConfig(
 		bucketManager,
 		lb,
 		signer,
 		storageService,
-		cfg.S3API.AccessKey,
-		cfg.S3API.SecretKey,
 		metricsService,
-		cfg.S3API.ProxyMode,
-		cfg.S3API.AuthRequired,
-		cfg.S3API.VirtualHost,
-		cfg.S3API.Host,
+		&cfg.S3API,
 	)
 
 	// 注册配置热更新回调

@@ -68,6 +68,41 @@ func signedBucketRequest(t *testing.T, router http.Handler, method, target, body
 	return resp
 }
 
+func TestPresignedBucketListing(t *testing.T) {
+	router, _ := bucketRoutesFixture(t, "")
+	credentials := aws.Credentials{AccessKeyID: "test", SecretAccessKey: "test-secret"}
+	for _, target := range []string{"http://example.test/logical", "http://logical.example.test:8080/"} {
+		t.Run(target, func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				age  time.Duration
+				want int
+			}{
+				{"still valid after five minutes", 30 * time.Minute, http.StatusOK},
+				{"expired", 61 * time.Minute, http.StatusForbidden},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					req := httptest.NewRequest(http.MethodGet, target+"?list-type=2&X-Amz-Expires=3600", nil)
+					signed, _, err := v4.NewSigner().PresignHTTP(req.Context(), credentials, req, "UNSIGNED-PAYLOAD", "s3", "us-east-1", time.Now().Add(-tc.age), func(o *v4.SignerOptions) {
+						o.DisableURIPathEscaping = true
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					resp := httptest.NewRecorder()
+					router.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, signed, nil))
+					if resp.Code != tc.want {
+						t.Fatalf("status = %d, want %d: %s", resp.Code, tc.want, resp.Body)
+					}
+					if tc.want == http.StatusForbidden {
+						checkAuthFailure(t, resp, "AccessDenied", "Request has expired")
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestSignedBucketListingV2AndV1(t *testing.T) {
 	router, store := bucketRoutesFixture(t, "")
 	for _, key := range []string{"z", "m/2", "a", "m/1", "b"} {

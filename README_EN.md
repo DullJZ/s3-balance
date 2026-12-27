@@ -9,7 +9,7 @@ S3 Balance is an S3-compatible load balancer written in Go. It automatically sel
 - **Health Monitoring**: Periodic health checks and capacity statistics, with Prometheus metrics exposed at `/metrics`.
 - **Virtual Bucket Mapping**: Only virtual bucket names are exposed externally, while real buckets are transparently scheduled in the backend.
 - **Proxy or Redirect Mode**: Choose between service-forwarded data or 302 redirects for direct client connections.
-- **SigV4 Authentication**: When `s3api.auth_required` is enabled, AWS Signature Version 4 requests are validated using `github.com/DullJZ/s3-validate`.
+- **S3 Authentication**: When `s3api.auth_required` is enabled, [s3-validate](https://github.com/DullJZ/s3-validate) verifies SigV4 requests and optionally SigV2. SigV4 header signatures use a default five-minute clock-skew window; presigned requests expire according to `X-Amz-Expires`.
 
 ## Quick Start
 
@@ -87,7 +87,9 @@ go build -o s3-balance cmd/s3-balance/main.go
 - `buckets`: Lists real and virtual buckets. Entries with `virtual: true` are exposed externally, while real buckets are marked as `virtual: false`. Supports `path_style` and `max_size` settings.
 - `balancer`: Strategy (`round-robin`|`least-space`|`weighted`), health check intervals, retry counts, and delays.
 - `metrics`: Whether to enable Prometheus metrics, the path, and optional scrape token.
-- `s3api`: Access/Secret Key, `proxy_mode` (true=proxy, false=redirect), `auth_required` (SigV4 validation), `virtual_host` (host-style routing).
+- `s3api`: Access/Secret Key, `proxy_mode` (true=proxy, false=redirect), `auth_required` (SigV4 only by default), `virtual_host` (host-style routing).
+
+**Inbound legacy S3 SigV2 verification is off by default.** To support older clients, set both `s3api.auth_required: true` and `s3api.allow_sigv2: true`. SigV2 `Authorization` header signatures use `Date` or `x-amz-date`; presigned URLs use `Expires` as an absolute Unix timestamp in seconds. The gateway never retries failed SigV4 verification as SigV2. SigV2 verification does not validate the request body.
 
 ## API & Testing
 

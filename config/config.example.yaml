@@ -151,6 +151,9 @@ s3api:
   # 是否需要认证（使用配置的 access_key/secret_key）
   auth_required: true
 
+  # 仅在需要兼容旧版客户端时启用 AWS Signature V2（默认仅接受 V4）
+  allow_sigv2: false
+
   # 用于签名验证的Host（可选）
   # 当服务前有 nginx 等反向代理时，可以设置此项为客户端实际访问的域名
   # 留空则使用请求中的 Host 头

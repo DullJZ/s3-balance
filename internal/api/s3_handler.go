@@ -29,6 +29,7 @@ type handlerSettings struct {
 	secretKey     string
 	proxyMode     bool
 	authRequired  bool
+	allowSigV2    bool
 	virtualHost   bool
 	signatureHost string
 }
@@ -46,7 +47,21 @@ func NewS3Handler(
 	authRequired bool,
 	virtualHost bool,
 	signatureHost string,
+) *S3Handler {
+	return NewS3HandlerWithConfig(bucketManager, balancer, presigner, storage, metrics, &config.S3APIConfig{
+		AccessKey: accessKey, SecretKey: secretKey, ProxyMode: proxyMode,
+		AuthRequired: authRequired, VirtualHost: virtualHost, Host: signatureHost,
+	})
+}
 
+// NewS3HandlerWithConfig applies the same settings at startup and on reload.
+func NewS3HandlerWithConfig(
+	bucketManager *bucket.Manager,
+	balancer *balancer.Balancer,
+	presigner *presigner.Presigner,
+	storage *storage.Service,
+	metrics *metrics.Metrics,
+	cfg *config.S3APIConfig,
 ) *S3Handler {
 	handler := &S3Handler{
 		bucketManager: bucketManager,
@@ -55,19 +70,8 @@ func NewS3Handler(
 		storage:       storage,
 		metrics:       metrics,
 	}
-	handler.initSettings(accessKey, secretKey, proxyMode, authRequired, virtualHost, signatureHost)
+	handler.UpdateS3APIConfig(cfg)
 	return handler
-}
-
-func (h *S3Handler) initSettings(accessKey, secretKey string, proxyMode, authRequired, virtualHost bool, signatureHost string) {
-	h.settings.Store(handlerSettings{
-		accessKey:     accessKey,
-		secretKey:     secretKey,
-		proxyMode:     proxyMode,
-		authRequired:  authRequired,
-		virtualHost:   virtualHost,
-		signatureHost: signatureHost,
-	})
 }
 
 // RegisterS3Routes 注册S3兼容的路由
@@ -150,12 +154,17 @@ func (h *S3Handler) registerBucketRoutes(protected *mux.Router, pathStyle bool) 
 
 	// 添加中间件
 	protected.Use(h.accessLogMiddleware)
-	protected.Use(middleware.S3Signature(middleware.S3SignatureConfig{
+	auth := middleware.S3SignatureConfig{
+		AllowSigV2:    func() bool { return h.loadSettings().allowSigV2 },
 		Required:      h.authRequired,
 		Credentials:   h.credentials,
 		OnError:       h.handleAuthError,
 		SignatureHost: h.signatureHost,
-	}))
+	}
+	if !pathStyle {
+		auth.SigV2Bucket = func(r *http.Request) string { return mux.Vars(r)["bucket"] }
+	}
+	protected.Use(middleware.S3Signature(auth))
 }
 
 func (h *S3Handler) handleOptions(w http.ResponseWriter, _ *http.Request) {
@@ -199,6 +208,7 @@ func (h *S3Handler) UpdateS3APIConfig(cfg *config.S3APIConfig) {
 		secretKey:     cfg.SecretKey,
 		proxyMode:     cfg.ProxyMode,
 		authRequired:  cfg.AuthRequired,
+		allowSigV2:    cfg.AllowSigV2,
 		virtualHost:   cfg.VirtualHost,
 		signatureHost: cfg.Host,
 	})

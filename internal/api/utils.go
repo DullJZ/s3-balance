@@ -45,7 +45,7 @@ func (h *S3Handler) sendS3Error(w http.ResponseWriter, code string, message stri
 		statusCode = http.StatusNotFound
 	case "BucketAlreadyExists":
 		statusCode = http.StatusConflict
-	case "InvalidAccessKeyId", "SignatureDoesNotMatch", "AccessDenied":
+	case "InvalidAccessKeyId", "SignatureDoesNotMatch", "AccessDenied", "RequestTimeTooSkewed":
 		statusCode = http.StatusForbidden
 	case "InternalError":
 		statusCode = http.StatusInternalServerError
