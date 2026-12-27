@@ -107,6 +107,12 @@ func main() {
 		&cfg.S3API,
 	)
 
+	stopReplicas, err := s3Handler.StartReplicaMaintenance(ctx)
+	if err != nil {
+		log.Fatalf("Failed to initialize replica maintenance: %v", err)
+	}
+	defer stopReplicas()
+
 	// 注册配置热更新回调
 	configManager.OnConfigChange(func(newConfig *config.Config) {
 		log.Println("Configuration changed, updating components...")
@@ -150,7 +156,7 @@ func main() {
 	// 必须在S3路由之前注册，因为S3路由使用 /{bucket} 通配符会匹配所有路径
 	if cfg.API.Enabled {
 		log.Println("Management API enabled")
-		adminHandler := api.NewAdminHandler(bucketManager, lb, cfg, configManager)
+		adminHandler := api.NewAdminHandler(bucketManager, lb, cfg, configManager, storageService)
 		statsHandler := api.NewStatsHandler(storageService)
 
 		// 创建子路由器并应用中间件

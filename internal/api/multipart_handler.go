@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/DullJZ/s3-balance/internal/bucket"
@@ -50,6 +51,16 @@ func (h *S3Handler) handleUploadPart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.HasPrefix(uploadID, replicaMultipartPrefix) {
+		defer h.lockReplica(uploadID)()
+		state := h.requestReplicaUpload(w, bucketName, key, uploadID, false)
+		if state == nil {
+			return
+		}
+		h.uploadReplicaPart(w, r, uploadID, state, partNum, payload)
+		return
+	}
+
 	var targetBucket *bucket.BucketInfo
 
 	// 如果是虚拟存储桶，需要通过映射查找真实存储桶
@@ -57,6 +68,12 @@ func (h *S3Handler) handleUploadPart(w http.ResponseWriter, r *http.Request) {
 		// 获取虚拟存储桶映射
 		mapping, err := h.storage.GetVirtualBucketMapping(bucketName, key)
 		if err != nil {
+			if requestedBucket.Config.Replication != nil {
+				// A new replicated upload never needs a live object mapping. Do not
+				// let an unknown legacy ID create one as a side effect of UploadPart.
+				h.sendS3Error(w, "NoSuchUpload", "The specified multipart upload does not exist", uploadID)
+				return
+			}
 			// 对于分片上传，映射应该在初始化分片上传时已经创建
 			// 如果没有找到映射，使用负载均衡器选择一个新的存储桶
 			targetBucket, err = h.balancer.SelectBucket(key, contentLength)
@@ -182,10 +199,28 @@ func (h *S3Handler) handleMultipartUpload(w http.ResponseWriter, r *http.Request
 	}
 
 	var targetBucket *bucket.BucketInfo
-	var err error
 
 	// 如果是虚拟存储桶，需要选择真实存储桶并创建映射
 	if requestedBucket.IsVirtual() {
+		targets, err := h.replicaTargets(bucketName)
+		if err != nil {
+			h.replicaTargetError(w, key, err)
+			return
+		}
+		if targets != nil {
+			h.initiateReplicaUpload(w, r, bucketName, key, targets)
+			return
+		}
+		if strings.HasPrefix(key, storage.ReplicaPrefix) {
+			h.sendS3Error(w, "InvalidArgument", "Reserved physical object prefix", key)
+			return
+		}
+		defer h.lockLegacyObject(key)()
+		if mapping, err := h.storage.GetVirtualBucketMapping(bucketName, key); err == nil && strings.HasPrefix(mapping.RealObjectKey, storage.ReplicaPrefix) {
+			h.sendS3Error(w, "InvalidRequest", "Cannot overwrite a replicated object with a single-target multipart upload", key)
+			return
+		}
+
 		// 选择目标存储桶
 		targetBucket, err = h.balancer.SelectBucket(key, 0) // 分片上传时不检查空间
 		if err != nil {
@@ -336,6 +371,16 @@ func (h *S3Handler) handleListMultipartParts(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	if strings.HasPrefix(uploadID, replicaMultipartPrefix) {
+		defer h.lockReplica(uploadID)()
+		state := h.requestReplicaUpload(w, bucketName, key, uploadID, false)
+		if state == nil {
+			return
+		}
+		h.listReplicaParts(w, bucketName, key, uploadID, state, partNumberMarker, maxParts)
+		return
+	}
+
 	var targetBucket *bucket.BucketInfo
 
 	// 如果是虚拟存储桶，需要通过映射查找真实存储桶
@@ -444,6 +489,17 @@ func (h *S3Handler) handleCompleteMultipartUpload(w http.ResponseWriter, r *http
 		return
 	}
 
+	if strings.HasPrefix(uploadID, replicaMultipartPrefix) {
+		defer h.lockReplica(uploadID)()
+		state := h.requestReplicaUpload(w, bucketName, key, uploadID, false)
+		if state == nil {
+			return
+		}
+		h.completeReplicaUpload(w, r, bucketName, key, uploadID, state)
+		return
+	}
+
+	defer h.lockLegacyObject(key)()
 	var targetBucket *bucket.BucketInfo
 
 	// 如果是虚拟存储桶，需要通过映射查找真实存储桶
@@ -452,6 +508,11 @@ func (h *S3Handler) handleCompleteMultipartUpload(w http.ResponseWriter, r *http
 		mapping, err := h.storage.GetVirtualBucketMapping(bucketName, key)
 		if err != nil {
 			h.sendS3Error(w, "NoSuchKey", "The specified key does not exist", key)
+			return
+		}
+
+		if strings.HasPrefix(mapping.RealObjectKey, storage.ReplicaPrefix) {
+			h.sendS3Error(w, "NoSuchUpload", "The specified multipart upload does not exist", uploadID)
 			return
 		}
 
@@ -642,6 +703,21 @@ func (h *S3Handler) handleAbortMultipartUpload(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	if strings.HasPrefix(uploadID, replicaMultipartPrefix) {
+		defer h.lockReplica(uploadID)()
+		state := h.requestReplicaUpload(w, bucketName, key, uploadID, true)
+		if state == nil {
+			return
+		}
+		if err := h.abortReplicaUpload(uploadID, state); err != nil {
+			h.sendS3Error(w, "InternalError", "Failed to abort multipart upload", key)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	defer h.lockLegacyObject(key)()
 	var targetBucket *bucket.BucketInfo
 
 	// 如果是虚拟存储桶，需要通过映射查找真实存储桶
@@ -651,6 +727,11 @@ func (h *S3Handler) handleAbortMultipartUpload(w http.ResponseWriter, r *http.Re
 		if err != nil {
 			// 如果映射不存在，可能是上传已经被中止了，返回成功
 			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		if strings.HasPrefix(mapping.RealObjectKey, storage.ReplicaPrefix) {
+			h.sendS3Error(w, "NoSuchUpload", "The specified multipart upload does not exist", uploadID)
 			return
 		}
 

@@ -63,6 +63,7 @@ func (h *S3Handler) handleDeleteObjects(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
+	h.tryReplicaCleanup()
 	h.sendXMLResponse(w, http.StatusOK, res)
 }
 
@@ -111,6 +112,7 @@ func endOfDeleteXML(dec *xml.Decoder) bool {
 
 func (h *S3Handler) deleteMappedKey(ctx context.Context, bucketName, key string) error {
 	var backend *bucket.BucketInfo
+	h.replication.publish.Lock()
 	err := h.storage.DeleteMappedObject(bucketName, key, func(realBucket, realKey string) error {
 		target, ok := h.bucketManager.GetBucket(realBucket)
 		if !ok || target.IsVirtual() || target.Client == nil {
@@ -122,6 +124,7 @@ func (h *S3Handler) deleteMappedKey(ctx context.Context, bucketName, key string)
 		_, err := target.Client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(realBucket), Key: aws.String(realKey)})
 		return err
 	})
+	h.replication.publish.Unlock()
 	if backend != nil {
 		h.recordBackendOperation(backend, bucket.OperationTypeA)
 	}

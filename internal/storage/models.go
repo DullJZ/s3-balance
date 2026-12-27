@@ -85,6 +85,7 @@ type UploadSession struct {
 	Key               string         `gorm:"index;size:512;not null" json:"key"`
 	BucketName        string         `gorm:"index;size:255;not null" json:"bucket_name"`
 	VirtualBucketName *string        `gorm:"index;size:255" json:"virtual_bucket_name,omitempty"` // nil for legacy sessions with no verified owner
+	ReplicaData       []byte         `gorm:"<-:update" json:"-"`                                  // Omit from legacy inserts on pre-migration databases.
 	CompletedParts    int            `gorm:"not null;default:0" json:"completed_parts"`
 	Size              int64          `gorm:"not null;default:0" json:"size"`
 	Status            string         `gorm:"size:32;not null;default:'pending'" json:"status"` // pending, completed, aborted

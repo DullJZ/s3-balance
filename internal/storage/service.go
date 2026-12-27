@@ -12,7 +12,9 @@ import (
 
 // Service 存储服务（管理对象元数据）
 type Service struct {
-	db *gorm.DB
+	db             *gorm.DB
+	hasReplicas    bool
+	hasReplicaData bool
 }
 
 // OperationCounts 后端操作计数
@@ -23,9 +25,12 @@ type OperationCounts struct {
 
 // NewService 创建新的存储服务
 func NewService(db *gorm.DB) *Service {
-	return &Service{
-		db: db,
+	s := &Service{db: db}
+	if db != nil {
+		s.hasReplicas = db.Migrator().HasTable(&Replica{})
+		s.hasReplicaData = db.Migrator().HasColumn(&UploadSession{}, "ReplicaData")
 	}
+	return s
 }
 
 // RecordObject 记录对象信息
@@ -40,14 +45,13 @@ func (s *Service) RecordObjectWithETag(key, bucketName string, size int64, metad
 		values[k] = v
 	}
 	obj := &Object{Key: key, BucketName: bucketName}
-	result := s.db.Where("`key` = ? AND bucket_name = ?", key, bucketName).Assign(map[string]interface{}{
-		"size":         size,
-		"metadata":     values,
-		"e_tag":        etag,
-		"content_type": contentType,
-	}).FirstOrCreate(obj)
-	if result.Error != nil {
-		return fmt.Errorf("failed to record object: %w", result.Error)
+	err := s.withLegacyTarget(bucketName, key, func(tx *gorm.DB) error {
+		return tx.Where(map[string]any{"key": key, "bucket_name": bucketName}).Assign(map[string]interface{}{
+			"size": size, "metadata": values, "e_tag": etag, "content_type": contentType,
+		}).FirstOrCreate(obj).Error
+	})
+	if err != nil {
+		return fmt.Errorf("failed to record object: %w", err)
 	}
 
 	s.updateBucketStats(bucketName)
@@ -426,7 +430,7 @@ func (s *Service) recordUploadSession(uploadID, key, bucketName string, virtualB
 // GetUploadSession 获取上传会话
 func (s *Service) GetUploadSession(uploadID string) (*UploadSession, error) {
 	var session UploadSession
-	if err := s.db.Where("upload_id = ?", uploadID).First(&session).Error; err != nil {
+	if err := s.db.Select("*").Where("upload_id = ?", uploadID).First(&session).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
 			return nil, fmt.Errorf("upload session not found: %s", uploadID)
 		}
@@ -579,7 +583,7 @@ func (s *Service) ListPendingMultipartUploads(ctx context.Context, virtualBucket
 
 // GetPendingUploadSessions 获取正在进行中的上传会话
 func (s *Service) GetPendingUploadSessions(prefix string, keyMarker string, uploadIdMarker string, maxUploads int) ([]*UploadSession, error) {
-	query := s.db.Model(&UploadSession{}).Where("status = ?", "pending")
+	query := s.db.Model(&UploadSession{}).Select("*").Where("status = ?", "pending")
 
 	// 根据前缀过滤
 	if prefix != "" {
@@ -614,7 +618,7 @@ func (s *Service) GetPendingUploadSessions(prefix string, keyMarker string, uplo
 
 // CleanExpiredSessions 清理过期的上传会话
 func (s *Service) CleanExpiredSessions() error {
-	if err := s.db.Where("expires_at < ? AND status = ?", time.Now(), "pending").
+	if err := s.db.Where("expires_at < ? AND status = ? AND upload_id NOT LIKE ?", time.Now(), "pending", "replica-%").
 		Delete(&UploadSession{}).Error; err != nil {
 		return fmt.Errorf("failed to clean expired sessions: %w", err)
 	}
@@ -694,7 +698,7 @@ func (s *Service) CreateVirtualBucketMapping(virtualBucketName, objectKey, realB
 		RealObjectKey:     realObjectKey,
 	}
 
-	if err := s.db.Create(mapping).Error; err != nil {
+	if err := s.withLegacyTarget(realBucketName, realObjectKey, func(tx *gorm.DB) error { return tx.Create(mapping).Error }); err != nil {
 		return fmt.Errorf("failed to create virtual bucket mapping: %w", err)
 	}
 

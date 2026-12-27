@@ -89,9 +89,14 @@ func (m *Manager) pollConfig() {
 			}
 
 			// 检查文件修改时间
-			if fileInfo.ModTime().After(m.lastModTime) {
-				log.Printf("Config file %s modified (detected by polling), reloading...", m.configFile)
+			m.mutex.Lock()
+			changed := fileInfo.ModTime().After(m.lastModTime)
+			if changed {
 				m.lastModTime = fileInfo.ModTime()
+			}
+			m.mutex.Unlock()
+			if changed {
+				log.Printf("Config file %s modified (detected by polling), reloading...", m.configFile)
 				m.reloadConfig()
 			}
 
@@ -107,8 +112,7 @@ func (m *Manager) GetConfig() *Config {
 	defer m.mutex.RUnlock()
 
 	// 返回配置的副本以避免并发修改
-	configCopy := *m.config
-	return &configCopy
+	return m.config.Clone()
 }
 
 // OnConfigChange 注册配置变化回调
@@ -134,7 +138,9 @@ func (m *Manager) watchConfig() {
 
 				// 更新最后修改时间以避免轮询重复触发
 				if fileInfo, err := os.Stat(m.configFile); err == nil {
+					m.mutex.Lock()
 					m.lastModTime = fileInfo.ModTime()
+					m.mutex.Unlock()
 				}
 
 				m.reloadConfig()
@@ -183,7 +189,7 @@ func (m *Manager) reloadConfig() {
 						log.Printf("Config change callback panic: %v", r)
 					}
 				}()
-				callback(newConfig)
+				callback(newConfig.Clone())
 			}()
 		}
 	}()
@@ -241,6 +247,8 @@ func (m *Manager) UpdateConfig(newConfig *Config) error {
 		return err
 	}
 
+	newConfig = newConfig.Clone()
+
 	// 2. 备份当前配置文件
 	if err := m.backupConfigFile(); err != nil {
 		log.Printf("Failed to backup config file: %v", err)
@@ -275,7 +283,7 @@ func (m *Manager) UpdateConfig(newConfig *Config) error {
 						log.Printf("Config change callback panic: %v", r)
 					}
 				}()
-				callback(newConfig)
+				callback(newConfig.Clone())
 			}()
 		}
 	}()
@@ -288,6 +296,9 @@ func (m *Manager) UpdateConfig(newConfig *Config) error {
 
 // validateConfig 验证配置的有效性
 func (m *Manager) validateConfig(cfg *Config) error {
+	if err := cfg.ValidateReplication(); err != nil {
+		return err
+	}
 	// 基本验证
 	if cfg.Server.Port <= 0 || cfg.Server.Port > 65535 {
 		return fmt.Errorf("invalid server port: %d", cfg.Server.Port)

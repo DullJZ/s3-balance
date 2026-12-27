@@ -3,6 +3,8 @@ package config
 import (
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -42,6 +44,13 @@ type BucketConfig struct {
 	PathStyle       bool                 `yaml:"path_style"`        // 是否使用路径风格访问
 	Virtual         bool                 `yaml:"virtual"`           // 是否为虚拟存储桶（仅S3 API中可见）
 	OperationLimits OperationLimitConfig `yaml:"operation_limits"`
+	Replication     *ReplicationConfig   `yaml:"replication,omitempty" json:",omitempty"`
+}
+
+// ReplicationConfig 为虚拟桶指定主存储桶和有序备份列表。
+type ReplicationConfig struct {
+	Primary string   `yaml:"primary"`
+	Backups []string `yaml:"backups"`
 }
 
 // OperationLimitConfig 后端操作次数限制配置
@@ -119,8 +128,62 @@ func Load(configPath string) (*Config, error) {
 
 	// 设置默认值
 	config.SetDefaults()
+	if err := config.ValidateReplication(); err != nil {
+		return nil, err
+	}
 
 	return &config, nil
+}
+
+// Clone 返回独立的配置快照，避免修改待验证的配置时影响当前配置。
+func (c *Config) Clone() *Config {
+	out := *c
+	out.Buckets = slices.Clone(c.Buckets)
+	for i, b := range out.Buckets {
+		if b.Replication != nil {
+			r := *b.Replication
+			r.Backups = slices.Clone(r.Backups)
+			out.Buckets[i].Replication = &r
+		}
+	}
+	return &out
+}
+
+// ValidateReplication 仅校验复制相关配置，不改变未配置复制的桶的校验规则。
+func (c *Config) ValidateReplication() error {
+	byName := make(map[string]*BucketConfig, len(c.Buckets))
+	for i := range c.Buckets {
+		b := &c.Buckets[i]
+		if _, exists := byName[b.Name]; exists {
+			byName[b.Name] = nil // 重名无法唯一确定目标
+		} else {
+			byName[b.Name] = b
+		}
+	}
+	for _, b := range c.Buckets {
+		r := b.Replication
+		if r == nil {
+			continue
+		}
+		if !b.Virtual || strings.TrimSpace(b.Name) == "" || byName[b.Name] == nil {
+			return fmt.Errorf("bucket %q: replication requires a uniquely named virtual bucket", b.Name)
+		}
+		if strings.TrimSpace(r.Primary) == "" || len(r.Backups) == 0 {
+			return fmt.Errorf("bucket %q: replication requires a primary and at least one backup", b.Name)
+		}
+		seen := make(map[string]bool)
+		for _, name := range append([]string{r.Primary}, r.Backups...) {
+			if seen[name] {
+				return fmt.Errorf("bucket %q: duplicate replication target %q", b.Name, name)
+			}
+			seen[name] = true
+			target := byName[name]
+			if strings.TrimSpace(name) == "" || target == nil || !target.Enabled || target.Virtual {
+				return fmt.Errorf("bucket %q: replication target %q must identify one enabled non-virtual bucket", b.Name, name)
+			}
+		}
+	}
+	return nil
 }
 
 // SetDefaults 设置默认配置值

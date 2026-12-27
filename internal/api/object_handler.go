@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/DullJZ/s3-balance/internal/bucket"
+	"github.com/DullJZ/s3-balance/internal/storage"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/gorilla/mux"
@@ -58,6 +59,9 @@ func (h *S3Handler) handleGetObject(w http.ResponseWriter, r *http.Request, buck
 	mapping, err := h.storage.GetVirtualBucketMapping(bucketName, key)
 	if err != nil {
 		h.sendS3Error(w, "NoSuchKey", "The specified key does not exist", key)
+		return
+	}
+	if h.serveReplicaRead(w, r, mapping) {
 		return
 	}
 	targetBucket, ok := h.bucketManager.GetBucket(mapping.RealBucketName)
@@ -131,6 +135,9 @@ func (h *S3Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, buc
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
+	if h.serveReplicaRead(w, r, mapping) {
+		return
+	}
 	targetBucket, ok := h.bucketManager.GetBucket(mapping.RealBucketName)
 	if !ok || targetBucket.IsVirtual() {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -194,6 +201,15 @@ func (h *S3Handler) handlePutObject(w http.ResponseWriter, r *http.Request, buck
 		return
 	}
 
+	if requestedBucket.Config.Replication != nil {
+		h.putReplicated(w, r, bucketName, key, payload, r.Header, false)
+		return
+	}
+	if strings.HasPrefix(key, storage.ReplicaPrefix) {
+		h.sendS3Error(w, "InvalidArgument", "Reserved physical object prefix", key)
+		return
+	}
+	defer h.lockLegacyObject(key)()
 	var targetBucket *bucket.BucketInfo
 	realKey := key
 	newMapping := false
@@ -281,7 +297,7 @@ func (h *S3Handler) handlePutObject(w http.ResponseWriter, r *http.Request, buck
 	}
 }
 
-// handleCopyObject 复制对象（只在数据库中创建新映射）
+// handleCopyObject materializes copies for replicated destinations.
 func (h *S3Handler) handleCopyObject(w http.ResponseWriter, r *http.Request, destBucket, destKey, copySource string) {
 	// 解析复制源 (格式: /source-bucket/source-key 或 source-bucket/source-key)
 	copySource = strings.TrimPrefix(copySource, "/")
@@ -295,7 +311,7 @@ func (h *S3Handler) handleCopyObject(w http.ResponseWriter, r *http.Request, des
 	sourceKey := parts[1]
 
 	// URL 解码源对象键
-	sourceKey, err := url.QueryUnescape(sourceKey)
+	sourceKey, err := url.PathUnescape(sourceKey)
 	if err != nil {
 		h.sendS3Error(w, "InvalidArgument", "Invalid source key encoding", sourceKey)
 		return
@@ -315,22 +331,6 @@ func (h *S3Handler) handleCopyObject(w http.ResponseWriter, r *http.Request, des
 		return
 	}
 
-	// 获取元数据指令
-	metadataDirective := r.Header.Get("x-amz-metadata-directive")
-	var metadata map[string]string
-
-	if metadataDirective == "REPLACE" {
-		// 使用请求中的新元数据
-		metadata = make(map[string]string)
-		for k, v := range r.Header {
-			if strings.HasPrefix(strings.ToLower(k), "x-amz-meta-") {
-				metaKey := strings.TrimPrefix(strings.ToLower(k), "x-amz-meta-")
-				metadata[metaKey] = v[0]
-			}
-		}
-	}
-	// 如果是 COPY 或未指定，则复制源对象的元数据（在 storage.CopyObject 中处理）
-
 	// 获取源对象的映射信息
 	sourceMapping, err := h.storage.GetVirtualBucketMapping(sourceBucket, sourceKey)
 	if err != nil {
@@ -346,6 +346,27 @@ func (h *S3Handler) handleCopyObject(w http.ResponseWriter, r *http.Request, des
 		return
 	}
 
+	if destBucketInfo.Config.Replication != nil {
+		h.copyReplicated(w, r, sourceMapping, destBucket, destKey)
+		return
+	}
+	if strings.HasPrefix(destKey, storage.ReplicaPrefix) {
+		h.sendS3Error(w, "InvalidArgument", "Reserved physical object prefix", destKey)
+		return
+	}
+	// An alias must not attach to an obsolete replica generation.
+	h.replication.publish.Lock()
+	defer h.replication.publish.Unlock()
+	current, err := h.storage.GetVirtualBucketMapping(sourceBucket, sourceKey)
+	if err != nil || current.RealObjectKey != sourceMapping.RealObjectKey || current.RealBucketName != sourceMapping.RealBucketName {
+		h.sendS3Error(w, "NoSuchKey", "Copy source changed", sourceKey)
+		return
+	}
+	existing, _ := h.storage.GetVirtualBucketMapping(destBucket, destKey)
+	if existing != nil && (strings.HasPrefix(existing.RealObjectKey, storage.ReplicaPrefix) || strings.HasPrefix(sourceMapping.RealObjectKey, storage.ReplicaPrefix)) {
+		h.sendS3Error(w, "InvalidRequest", "Cannot replace a replica mapping with a single-target alias", destKey)
+		return
+	}
 	// 创建新的虚拟存储桶映射，指向相同的真实bucket和真实key
 	if err := h.storage.CreateVirtualBucketMapping(destBucket, destKey, sourceMapping.RealBucketName, sourceMapping.RealObjectKey); err != nil {
 		log.Printf("Failed to create virtual bucket mapping for copied object %s: %v", destKey, err)
@@ -386,6 +407,7 @@ func (h *S3Handler) handleDeleteObject(w http.ResponseWriter, r *http.Request, b
 			h.sendS3Error(w, "InternalError", "Failed to delete object", key)
 			return
 		}
+		h.tryReplicaCleanup()
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -8,6 +8,7 @@ import (
 	"github.com/DullJZ/s3-balance/internal/balancer"
 	"github.com/DullJZ/s3-balance/internal/bucket"
 	"github.com/DullJZ/s3-balance/internal/config"
+	"github.com/DullJZ/s3-balance/internal/storage"
 	"github.com/gorilla/mux"
 )
 
@@ -17,6 +18,7 @@ type AdminHandler struct {
 	balancer      *balancer.Balancer
 	config        *config.Config
 	configManager *config.Manager
+	storage       *storage.Service
 }
 
 // NewAdminHandler 创建新的管理API处理器
@@ -25,33 +27,37 @@ func NewAdminHandler(
 	balancer *balancer.Balancer,
 	cfg *config.Config,
 	configManager *config.Manager,
+	store *storage.Service,
 ) *AdminHandler {
 	return &AdminHandler{
 		bucketManager: bucketManager,
 		balancer:      balancer,
 		config:        cfg,
 		configManager: configManager,
+		storage:       store,
 	}
 }
 
 // BucketResponse 存储桶响应结构
 type BucketResponse struct {
-	Name            string    `json:"name"`
-	Endpoint        string    `json:"endpoint"`
-	Region          string    `json:"region"`
-	MaxSize         string    `json:"max_size"`
-	MaxSizeBytes    int64     `json:"max_size_bytes"`
-	UsedSize        int64     `json:"used_size"`
-	AvailableSize   int64     `json:"available_size"`
-	UsagePercent    float64   `json:"usage_percent"`
-	ObjectCount     int64     `json:"object_count"`
-	Weight          int       `json:"weight"`
-	Enabled         bool      `json:"enabled"`
-	Available       bool      `json:"available"`
-	Virtual         bool      `json:"virtual"`
-	LastChecked     time.Time `json:"last_checked"`
-	OperationCountA int64     `json:"operation_count_a"`
-	OperationCountB int64     `json:"operation_count_b"`
+	Replication     *replicationPolicyResponse `json:"replication,omitempty"`
+	ReplicaStats    *storage.ReplicaStats      `json:"replica_stats,omitempty"`
+	Name            string                     `json:"name"`
+	Endpoint        string                     `json:"endpoint"`
+	Region          string                     `json:"region"`
+	MaxSize         string                     `json:"max_size"`
+	MaxSizeBytes    int64                      `json:"max_size_bytes"`
+	UsedSize        int64                      `json:"used_size"`
+	AvailableSize   int64                      `json:"available_size"`
+	UsagePercent    float64                    `json:"usage_percent"`
+	ObjectCount     int64                      `json:"object_count"`
+	Weight          int                        `json:"weight"`
+	Enabled         bool                       `json:"enabled"`
+	Available       bool                       `json:"available"`
+	Virtual         bool                       `json:"virtual"`
+	LastChecked     time.Time                  `json:"last_checked"`
+	OperationCountA int64                      `json:"operation_count_a"`
+	OperationCountB int64                      `json:"operation_count_b"`
 	OperationLimits struct {
 		TypeA int `json:"type_a"`
 		TypeB int `json:"type_b"`
@@ -80,6 +86,9 @@ func (h *AdminHandler) RegisterRoutes(router *mux.Router) {
 	// 注册路由，同时支持 OPTIONS 方法用于 CORS 预检
 	router.HandleFunc("/buckets", h.ListBuckets).Methods(http.MethodGet, http.MethodOptions)
 	router.HandleFunc("/buckets/{name}", h.GetBucketDetail).Methods(http.MethodGet, http.MethodOptions)
+	router.HandleFunc("/buckets/{name}/replication", h.GetBucketReplication).Methods(http.MethodGet, http.MethodOptions)
+	router.HandleFunc("/replication/stats", h.GetReplicationStats).Methods(http.MethodGet, http.MethodOptions)
+	router.HandleFunc("/replication/cleanup", h.GetReplicaCleanup).Methods(http.MethodGet, http.MethodOptions)
 	router.HandleFunc("/health", h.GetHealth).Methods(http.MethodGet, http.MethodOptions)
 	router.HandleFunc("/config", h.GetConfig).Methods(http.MethodGet, http.MethodOptions)
 	router.HandleFunc("/config", h.UpdateConfig).Methods(http.MethodPost, http.MethodOptions)
@@ -94,8 +103,13 @@ func (h *AdminHandler) ListBuckets(w http.ResponseWriter, r *http.Request) {
 		Buckets: make([]BucketResponse, 0, len(buckets)),
 	}
 
+	stats, err := h.storage.AllBucketReplicaStats()
+	if err != nil {
+		replicaStatsError(w, err)
+		return
+	}
 	for _, b := range buckets {
-		bucketResp := h.convertBucketInfo(b)
+		bucketResp := h.convertBucketInfo(b, stats[b.Config.Name])
 		response.Buckets = append(response.Buckets, bucketResp)
 	}
 
@@ -114,7 +128,16 @@ func (h *AdminHandler) GetBucketDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	response := h.convertBucketInfo(bucketInfo)
+	var stats storage.ReplicaStats
+	if bucketInfo.IsVirtual() {
+		var err error
+		stats, err = h.storage.ReplicaStats(name)
+		if err != nil {
+			replicaStatsError(w, err)
+			return
+		}
+	}
+	response := h.convertBucketInfo(bucketInfo, stats)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(response)
@@ -198,20 +221,20 @@ func (h *AdminHandler) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 // convertBucketInfo 转换BucketInfo为BucketResponse
-func (h *AdminHandler) convertBucketInfo(b *bucket.BucketInfo) BucketResponse {
+func (h *AdminHandler) convertBucketInfo(b *bucket.BucketInfo, stats storage.ReplicaStats) BucketResponse {
 	resp := BucketResponse{
 		Name:            b.Config.Name,
 		Endpoint:        b.Config.Endpoint,
 		Region:          b.Config.Region,
 		MaxSize:         b.Config.MaxSize,
 		MaxSizeBytes:    b.Config.MaxSizeBytes,
-		UsedSize:        b.UsedSize,
+		UsedSize:        b.GetUsedSize(),
 		ObjectCount:     b.GetObjectCount(),
 		Weight:          b.Config.Weight,
 		Enabled:         b.Config.Enabled,
-		Available:       b.Available,
+		Available:       b.IsAvailable(),
 		Virtual:         b.Config.Virtual,
-		LastChecked:     b.LastChecked,
+		LastChecked:     b.GetLastChecked(),
 		OperationCountA: b.GetOperationCount(bucket.OperationTypeA),
 		OperationCountB: b.GetOperationCount(bucket.OperationTypeB),
 	}
@@ -221,16 +244,25 @@ func (h *AdminHandler) convertBucketInfo(b *bucket.BucketInfo) BucketResponse {
 
 	// 计算可用空间
 	if b.Config.MaxSizeBytes > 0 {
-		resp.AvailableSize = b.Config.MaxSizeBytes - b.UsedSize
+		resp.AvailableSize = b.Config.MaxSizeBytes - resp.UsedSize
 		if resp.AvailableSize < 0 {
 			resp.AvailableSize = 0
 		}
 		// 计算使用百分比
-		resp.UsagePercent = float64(b.UsedSize) / float64(b.Config.MaxSizeBytes) * 100
+		resp.UsagePercent = float64(resp.UsedSize) / float64(b.Config.MaxSizeBytes) * 100
 	} else {
 		resp.AvailableSize = -1 // -1 表示无限制
 		resp.UsagePercent = 0
 	}
 
+	if b.IsVirtual() {
+		resp.ReplicaStats = &stats
+		resp.Replication = h.replicationPolicy(b)
+		resp.ObjectCount, resp.UsedSize = stats.LogicalObjects, stats.LogicalBytes
+		if resp.Replication != nil {
+			resp.Available = resp.Replication.Status != "unavailable"
+			resp.AvailableSize = resp.Replication.AvailableSize
+		}
+	}
 	return resp
 }

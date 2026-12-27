@@ -1,65 +1,65 @@
 package storage
 
 import (
+	"database/sql"
 	"fmt"
 
 	"gorm.io/gorm"
 )
 
-// DeleteMappedObject removes one logical key. Checking references after
-// removing the mapping in a write transaction serializes competing deletes.
-// A backend failure rolls the transaction back so the key can be retried.
+// detachMapping returns the old physical target only when its last reference is gone.
+func detachMapping(tx *gorm.DB, virtualBucketName, objectKey string) (*VirtualBucketMapping, error) {
+	var mappings []VirtualBucketMapping
+	query := "virtual_bucket_name = ? AND object_key = ?"
+	if tx.Dialector.Name() == "sqlite" {
+		// Acquire the write lock before reading. A deferred read transaction
+		// otherwise cannot upgrade if an access log commits in the meantime.
+		if err := tx.Model(&VirtualBucketMapping{}).Where(query, virtualBucketName, objectKey).
+			UpdateColumn("object_key", gorm.Expr("object_key")).Error; err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Where(query, virtualBucketName, objectKey).Find(&mappings).Error; err != nil {
+		return nil, err
+	}
+	if len(mappings) == 0 {
+		return nil, nil
+	}
+	target := mappings[0]
+	for _, mapping := range mappings[1:] {
+		if mapping.RealBucketName != target.RealBucketName || mapping.RealObjectKey != target.RealObjectKey {
+			return nil, fmt.Errorf("conflicting mappings for %s/%s", virtualBucketName, objectKey)
+		}
+	}
+	if err := tx.Where(query, virtualBucketName, objectKey).Delete(&VirtualBucketMapping{}).Error; err != nil {
+		return nil, err
+	}
+	var remaining int64
+	if err := tx.Model(&VirtualBucketMapping{}).
+		Where("real_bucket_name = ? AND real_object_key = ?", target.RealBucketName, target.RealObjectKey).
+		Count(&remaining).Error; err != nil {
+		return nil, err
+	}
+	if remaining > 0 {
+		return nil, nil
+	}
+	return &target, nil
+}
+
+// DeleteMappedObject queues replica cleanup atomically with removing the last
+// mapping. Legacy objects keep synchronous deletion and rollback on failure.
 func (s *Service) DeleteMappedObject(virtualBucketName, objectKey string, deletePhysical func(realBucket, realKey string) error) error {
-	var deletedBucket string
+	var retired []Replica
 	err := s.db.Transaction(func(tx *gorm.DB) error {
-		var mappings []VirtualBucketMapping
-		query := "virtual_bucket_name = ? AND object_key = ?"
-		if tx.Dialector.Name() == "sqlite" {
-			// Acquire the write lock before reading. A deferred read transaction
-			// otherwise cannot upgrade if an access log commits in the meantime.
-			if err := tx.Model(&VirtualBucketMapping{}).Where(query, virtualBucketName, objectKey).
-				UpdateColumn("object_key", gorm.Expr("object_key")).Error; err != nil {
-				return err
-			}
-		}
-		if err := tx.Where(query, virtualBucketName, objectKey).Find(&mappings).Error; err != nil {
+		target, err := detachMapping(tx, virtualBucketName, objectKey)
+		if err != nil || target == nil {
 			return err
 		}
-		if len(mappings) == 0 {
-			return nil
-		}
-		target := mappings[0]
-		for _, mapping := range mappings[1:] {
-			if mapping.RealBucketName != target.RealBucketName || mapping.RealObjectKey != target.RealObjectKey {
-				return fmt.Errorf("conflicting mappings for %s/%s", virtualBucketName, objectKey)
-			}
-		}
-		if err := tx.Where(query, virtualBucketName, objectKey).Delete(&VirtualBucketMapping{}).Error; err != nil {
-			return err
-		}
-		var remaining int64
-		if err := tx.Model(&VirtualBucketMapping{}).
-			Where("real_bucket_name = ? AND real_object_key = ?", target.RealBucketName, target.RealObjectKey).
-			Count(&remaining).Error; err != nil {
-			return err
-		}
-		if remaining > 0 {
-			return nil
-		}
-		// Stage the metadata delete before sending the physical delete. Both
-		// writes roll back if the backend rejects deletion.
-		if err := tx.Where(map[string]interface{}{"bucket_name": target.RealBucketName, "key": target.RealObjectKey}).
-			Delete(&Object{}).Error; err != nil {
-			return err
-		}
-		if err := deletePhysical(target.RealBucketName, target.RealObjectKey); err != nil {
-			return err
-		}
-		deletedBucket = target.RealBucketName
-		return nil
-	})
-	if err == nil && deletedBucket != "" {
-		_ = s.updateBucketStats(deletedBucket)
+		retired, err = s.retireTarget(tx, target, deletePhysical)
+		return err
+	}, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	if err == nil {
+		s.refreshReplicaStats(retired)
 	}
 	return err
 }

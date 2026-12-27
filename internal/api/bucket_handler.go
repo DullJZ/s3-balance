@@ -223,8 +223,19 @@ func (h *S3Handler) handleDeleteBucket(w http.ResponseWriter, r *http.Request, b
 
 	// 虚拟存储桶需要删除映射关系
 	if bucket.IsVirtual() {
-		// 删除虚拟存储桶映射
-		if err := h.storage.DeleteVirtualBucketMapping(bucketName); err != nil {
+		mappings, err := h.storage.GetVirtualBucketMappingsForBucket(bucketName)
+		if err != nil {
+			h.sendS3Error(w, "InternalError", "Failed to inspect bucket contents", bucketName)
+			return
+		}
+		for _, mapping := range mappings {
+			if mapping.ObjectKey != "" {
+				h.sendS3Error(w, "BucketNotEmpty", "The bucket is not empty", bucketName)
+				return
+			}
+		}
+		// Only remove the bucket placeholder, never mappings published concurrently.
+		if err := h.storage.DeleteVirtualBucketObjectMapping(bucketName, ""); err != nil {
 			h.sendS3Error(w, "InternalError", "Failed to delete virtual bucket mapping", bucketName)
 			return
 		}

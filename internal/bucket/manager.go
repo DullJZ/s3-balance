@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"reflect"
 	"sync"
 	"time"
 
@@ -45,6 +46,7 @@ type BucketInfo struct {
 type Manager struct {
 	buckets       map[string]*BucketInfo
 	mu            sync.RWMutex
+	lifecycleMu   sync.Mutex // 串行化监控启动、停止及热更新
 	config        *config.Config
 	stopChan      chan struct{}
 	metrics       *metrics.Metrics
@@ -56,20 +58,44 @@ type Manager struct {
 
 // NewManager 创建新的存储桶管理器
 func NewManager(cfg *config.Config, metrics *metrics.Metrics, storageService *storage.Service) (*Manager, error) {
+	if err := cfg.ValidateReplication(); err != nil {
+		return nil, err
+	}
+	cfg = cfg.Clone()
+	buckets, err := buildBuckets(cfg, nil)
+	if err != nil {
+		return nil, err
+	}
 	m := &Manager{
-		buckets:  make(map[string]*BucketInfo),
+		buckets:  buckets,
 		config:   cfg,
 		stopChan: make(chan struct{}),
 		metrics:  metrics,
 		storage:  storageService,
 	}
 
+	// 初始化健康监控
+	m.initHealthMonitoring()
+
+	// 加载持久化的操作计数
+	m.loadOperationCounts()
+
+	return m, nil
+}
+
+func buildBuckets(cfg *config.Config, previous map[string]*BucketInfo) (map[string]*BucketInfo, error) {
+	buckets := make(map[string]*BucketInfo)
 	// 初始化所有存储桶客户端
 	for _, bucketCfg := range cfg.Buckets {
 		if !bucketCfg.Enabled {
 			continue
 		}
 
+		old := previous[bucketCfg.Name]
+		if old != nil && reflect.DeepEqual(old.Config, bucketCfg) {
+			buckets[bucketCfg.Name] = old
+			continue
+		}
 		client, err := createS3Client(bucketCfg)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create S3 client for bucket %s: %w", bucketCfg.Name, err)
@@ -82,16 +108,19 @@ func NewManager(cfg *config.Config, metrics *metrics.Metrics, storageService *st
 			LastChecked: time.Now(),
 		}
 
-		m.buckets[bucketCfg.Name] = info
+		// 使用新快照发布配置，避免与直接读取 BucketInfo.Config 的请求竞争。
+		if old != nil && old.Config.Virtual == bucketCfg.Virtual && old.Config.Endpoint == bucketCfg.Endpoint && old.Config.Region == bucketCfg.Region {
+			old.mu.RLock()
+			info.UsedSize, info.ObjectCount = old.UsedSize, old.ObjectCount
+			info.Available, info.LastChecked = old.Available || old.operationLimitReached, old.LastChecked
+			info.SetOperationCount(OperationTypeA, old.operationCountA)
+			info.SetOperationCount(OperationTypeB, old.operationCountB)
+			old.mu.RUnlock()
+		}
+		buckets[bucketCfg.Name] = info
 	}
 
-	// 初始化健康监控
-	m.initHealthMonitoring()
-
-	// 加载持久化的操作计数
-	m.loadOperationCounts()
-
-	return m, nil
+	return buckets, nil
 }
 
 func (m *Manager) loadOperationCounts() {
@@ -223,6 +252,14 @@ func (m *Manager) initHealthMonitoring() {
 
 // Start 启动管理器（健康检查和统计更新）
 func (m *Manager) Start(ctx context.Context) {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	select {
+	case <-m.stopChan:
+		return
+	default:
+	}
+
 	m.monitorCtx = ctx
 	m.startMonitors()
 }
@@ -246,6 +283,14 @@ func (m *Manager) startMonitors() {
 
 // Stop 停止管理器
 func (m *Manager) Stop() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	select {
+	case <-m.stopChan:
+		return
+	default:
+	}
+
 	close(m.stopChan)
 
 	// 停止健康监控
@@ -307,11 +352,36 @@ func (b *BucketInfo) GetAvailableSpace() int64 {
 	return b.Config.MaxSizeBytes - b.UsedSize
 }
 
+// CanStoreReplica 在同一读锁下检查副本写入条件，不预占容量或操作次数。
+func (b *BucketInfo) CanStoreReplica(size int64) bool {
+	if b == nil || size < 0 {
+		return false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if !b.Config.Enabled || b.Config.Virtual || !b.Available || b.operationLimitReached {
+		return false
+	}
+	limits := b.Config.OperationLimits
+	if (limits.TypeA > 0 && b.operationCountA >= int64(limits.TypeA)) || (limits.TypeB > 0 && b.operationCountB >= int64(limits.TypeB)) {
+		return false
+	}
+	capacity := b.Config.MaxSizeBytes
+	return capacity == 0 || (capacity > 0 && b.UsedSize < capacity && size <= capacity-max(b.UsedSize, 0))
+}
+
 // IsAvailable 检查存储桶是否可用
 func (b *BucketInfo) IsAvailable() bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.Available
+}
+
+// GetLastChecked returns the latest health probe timestamp.
+func (b *BucketInfo) GetLastChecked() time.Time {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.LastChecked
 }
 
 // GetUsedSize 获取已使用容量
@@ -474,108 +544,47 @@ func (m *Manager) GetRealBuckets() []*BucketInfo {
 
 // UpdateConfig 更新配置（支持热更新）
 func (m *Manager) UpdateConfig(newConfig *config.Config) error {
-	log.Println("Updating bucket manager configuration...")
-
-	m.mu.Lock()
-	oldConfig := m.config
-	m.config = newConfig
-
-	// 检查是否需要重新创建存储桶
-	needsRestart := m.checkIfRestartNeeded(oldConfig, newConfig)
-	restartMonitors := false
-
-	if needsRestart {
-		log.Println("Bucket configuration changed significantly, recreating buckets...")
-
-		// 停止现有的监控
-		if m.healthMonitor != nil {
-			m.healthMonitor.Stop()
-		}
-		if m.statsMonitor != nil {
-			m.statsMonitor.Stop()
-		}
-
-		// 重新创建bucket映射
-		m.buckets = make(map[string]*BucketInfo)
-
-		// 初始化所有存储桶客户端
-		for _, bucketCfg := range newConfig.Buckets {
-			if !bucketCfg.Enabled {
-				continue
-			}
-
-			client, err := createS3Client(bucketCfg)
-			if err != nil {
-				// 如果创建失败，恢复旧配置并回滚
-				m.config = oldConfig
-				m.mu.Unlock()
-				return fmt.Errorf("failed to create S3 client for bucket %s: %v", bucketCfg.Name, err)
-			}
-
-			info := &BucketInfo{
-				Config:      bucketCfg,
-				Client:      client,
-				Available:   true,
-				LastChecked: time.Now(),
-			}
-
-			m.buckets[bucketCfg.Name] = info
-		}
-
-		// 重新初始化监控
-		m.initHealthMonitoring()
-		restartMonitors = true
-	} else {
-		// 只更新监控间隔（需要重启监控来改变间隔）
-		log.Println("Updating monitoring intervals...")
-		if m.healthMonitor != nil {
-			m.healthMonitor.Stop()
-		}
-		if m.statsMonitor != nil {
-			m.statsMonitor.Stop()
-		}
-		// 重新初始化监控以应用新的间隔
-		m.initHealthMonitoring()
-		restartMonitors = true
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	select {
+	case <-m.stopChan:
+		return fmt.Errorf("bucket manager stopped")
+	default:
 	}
 
+	if err := newConfig.ValidateReplication(); err != nil {
+		return err
+	}
+	newConfig = newConfig.Clone()
+	m.mu.Lock()
+	buckets, err := buildBuckets(newConfig, m.buckets)
+	if err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	// 仅虚拟桶的复制策略变化时，无需重启真实桶监控或重载操作计数。
+	restart := m.config.Balancer.HealthCheckPeriod != newConfig.Balancer.HealthCheckPeriod ||
+		m.config.Balancer.UpdateStatsPeriod != newConfig.Balancer.UpdateStatsPeriod
+	for name, old := range m.buckets {
+		if !old.Config.Virtual && buckets[name] != old {
+			restart = true
+		}
+	}
+	for name, next := range buckets {
+		if !next.Config.Virtual && m.buckets[name] != next {
+			restart = true
+		}
+	}
+	m.config, m.buckets = newConfig, buckets
+	if restart {
+		m.healthMonitor.Stop()
+		m.statsMonitor.Stop()
+		m.initHealthMonitoring()
+	}
 	m.mu.Unlock()
-
-	m.loadOperationCounts()
-
-	if restartMonitors {
+	if restart {
+		m.loadOperationCounts()
 		m.startMonitors()
 	}
-
-	log.Println("Bucket manager configuration updated successfully")
 	return nil
-}
-
-// checkIfRestartNeeded 检查是否需要重启bucket manager
-func (m *Manager) checkIfRestartNeeded(oldConfig, newConfig *config.Config) bool {
-	// 检查bucket数量变化
-	if len(oldConfig.Buckets) != len(newConfig.Buckets) {
-		return true
-	}
-
-	// 检查bucket配置变化
-	for i, oldBucket := range oldConfig.Buckets {
-		if i >= len(newConfig.Buckets) {
-			return true
-		}
-		newBucket := newConfig.Buckets[i]
-
-		// 检查关键配置项
-		if oldBucket.Name != newBucket.Name ||
-			oldBucket.Endpoint != newBucket.Endpoint ||
-			oldBucket.AccessKeyID != newBucket.AccessKeyID ||
-			oldBucket.SecretAccessKey != newBucket.SecretAccessKey ||
-			oldBucket.Region != newBucket.Region ||
-			oldBucket.Enabled != newBucket.Enabled ||
-			oldBucket.Virtual != newBucket.Virtual {
-			return true
-		}
-	}
-
-	return false
 }

@@ -225,6 +225,7 @@ func AutoMigrate() error {
 		&storage.UploadSession{},
 		&storage.AccessLog{},
 		&storage.VirtualBucketMapping{},
+		&storage.Replica{},
 	}
 
 	for _, model := range models {

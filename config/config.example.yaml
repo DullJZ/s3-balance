@@ -78,6 +78,11 @@ buckets:
     enabled: true
     path_style: false
     virtual: true  # 这是虚拟存储桶
+    # 可选：仅虚拟桶可配置复制，省略时仍使用负载均衡。
+    # 主桶和至少一个备份桶必须是互不重复、已启用的真实桶。
+    # replication:
+    #   primary: my-bucket-1
+    #   backups: [my-bucket-2, my-bucket-3]
 
   # 虚拟存储桶 - user-bucket-2（对客户端可见的唯一存储桶）
   - name: "user-bucket-2"

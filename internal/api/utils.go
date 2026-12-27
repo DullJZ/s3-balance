@@ -41,9 +41,13 @@ func (h *S3Handler) sendS3Error(w http.ResponseWriter, code string, message stri
 
 	statusCode := http.StatusBadRequest
 	switch code {
-	case "NoSuchBucket", "NoSuchKey", "ObjectLockConfigurationNotFoundError":
+	case "NoSuchBucket", "NoSuchKey", "NoSuchUpload", "ObjectLockConfigurationNotFoundError":
 		statusCode = http.StatusNotFound
-	case "BucketAlreadyExists":
+	case "ServiceUnavailable":
+		statusCode = http.StatusServiceUnavailable
+	case "EntityTooLarge":
+		statusCode = http.StatusRequestEntityTooLarge
+	case "BucketAlreadyExists", "BucketNotEmpty":
 		statusCode = http.StatusConflict
 	case "InvalidAccessKeyId", "SignatureDoesNotMatch", "AccessDenied", "RequestTimeTooSkewed":
 		statusCode = http.StatusForbidden

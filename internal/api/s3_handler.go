@@ -22,6 +22,7 @@ type S3Handler struct {
 	storage       *storage.Service
 	metrics       *metrics.Metrics
 	settings      atomic.Value
+	replication   replicaState
 }
 
 type handlerSettings struct {
