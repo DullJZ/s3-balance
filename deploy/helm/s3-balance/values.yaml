@@ -1,5 +1,10 @@
-# 默认值
-replicaCount: 3
+# 默认使用单副本 SQLite，不支持 HPA。
+replicaCount: 1
+
+database:
+  # sqlite: PVC + ConfigMap; external: 预先创建的 Secret，含完整 config.yaml。
+  mode: sqlite
+  existingSecret: ""
 
 image:
   repository: s3-balance
@@ -59,7 +64,7 @@ resources:
     memory: 128Mi
 
 autoscaling:
-  enabled: true
+  enabled: false
   minReplicas: 3
   maxReplicas: 10
   targetCPUUtilizationPercentage: 70

@@ -7,12 +7,9 @@ metadata:
     app: s3-balance
     tier: backend
 spec:
-  replicas: 3
+  replicas: 1
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 1
-      maxSurge: 1
+    type: Recreate
   selector:
     matchLabels:
       app: s3-balance
@@ -22,18 +19,8 @@ spec:
         app: s3-balance
         tier: backend
     spec:
-      affinity:
-        podAntiAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-          - weight: 100
-            podAffinityTerm:
-              labelSelector:
-                matchExpressions:
-                - key: app
-                  operator: In
-                  values:
-                  - s3-balance
-              topologyKey: kubernetes.io/hostname
+      securityContext:
+        fsGroup: 2000
       containers:
       - name: s3-balance
         image: s3-balance:latest
@@ -60,7 +47,7 @@ spec:
         livenessProbe:
           httpGet:
             path: /health
-            port: 8080
+            port: http
           initialDelaySeconds: 30
           periodSeconds: 10
           timeoutSeconds: 5
@@ -68,7 +55,7 @@ spec:
         readinessProbe:
           httpGet:
             path: /ready
-            port: 8080
+            port: http
           initialDelaySeconds: 10
           periodSeconds: 5
           timeoutSeconds: 3
@@ -87,6 +74,7 @@ spec:
         configMap:
           name: s3-balance-config
       - name: data
-        emptyDir: {}
+        persistentVolumeClaim:
+          claimName: s3-balance-data
       restartPolicy: Always
       terminationGracePeriodSeconds: 30

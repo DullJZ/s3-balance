@@ -1,5 +1,5 @@
-# HELM Values 生产环境配置
-replicaCount: 3
+# 单副本 SQLite 部署示例；不是高可用配置。
+replicaCount: 1
 
 image:
   repository: your-registry.com/s3-balance
@@ -25,10 +25,10 @@ ingress:
       paths:
         - path: /
           pathType: Prefix
-      tls:
-        - secretName: s3-balance-tls
-          hosts:
-            - s3-balance.your-domain.com
+  tls:
+    - secretName: s3-balance-tls
+      hosts:
+        - s3-balance.your-domain.com
 
 resources:
   limits:
@@ -39,11 +39,7 @@ resources:
     memory: 256Mi
 
 autoscaling:
-  enabled: true
-  minReplicas: 3
-  maxReplicas: 20
-  targetCPUUtilizationPercentage: 70
-  targetMemoryUtilizationPercentage: 80
+  enabled: false
 
 config:
   configYaml: |

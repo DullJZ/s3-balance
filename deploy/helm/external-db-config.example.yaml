@@ -1,0 +1,42 @@
+# Template only. Supply real credentials privately; do not commit a filled-in copy.
+# Create this Secret in the Helm release namespace before installation.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: s3-balance-external-config
+type: Opaque
+stringData:
+  config.yaml: |
+    server:
+      host: "0.0.0.0"
+      port: 8080
+
+    # MySQL is not verified for this deployment. This is a validation example only.
+    database:
+      type: "mysql"
+      dsn: "USER:PASSWORD@tcp(mysql.example.invalid:3306)/s3balance?parseTime=true&tls=true"
+      max_open_conns: 20
+      max_idle_conns: 5
+      auto_migrate: false
+
+    buckets:
+      - name: "example-bucket"
+        endpoint: "https://s3.example.invalid"
+        region: "us-east-1"
+        access_key_id: "CHANGEME"
+        secret_access_key: "CHANGEME"
+        max_size: "50GB"
+        weight: 10
+        enabled: true
+        use_ssl: true
+        path_style: true
+        virtual: false
+
+    metrics:
+      enabled: true
+      path: "/metrics"
+
+    s3api:
+      access_key: "CHANGEME"
+      secret_key: "CHANGEME"
+      auth_required: true

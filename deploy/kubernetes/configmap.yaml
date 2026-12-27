@@ -7,7 +7,7 @@ metadata:
     app: s3-balance
 data:
   config.yaml: |
-    # Kubernetes 生产环境配置
+    # Kubernetes 单副本 SQLite 配置
     server:
       host: "0.0.0.0"
       port: 8080

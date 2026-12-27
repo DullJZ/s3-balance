@@ -1,7 +1,7 @@
 {{/*
 Persistent Volume Claim template
 */}}
-{{- if .Values.persistence.enabled }}
+{{- if eq .Values.database.mode "sqlite" }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

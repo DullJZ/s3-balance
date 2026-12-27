@@ -1,6 +1,6 @@
 # S3 Balance 部署指南
 
-本目录包含 S3 Balance 服务的各种部署方案，从简单的 Docker Compose 到生产级的 Kubernetes 部署。
+本目录包含 S3 Balance 服务的各种部署方案，涵盖 Docker Compose、原生 Kubernetes 和 Helm。SQLite 部署为单实例，不提供高可用。
 
 ## 目录结构
 
@@ -14,7 +14,8 @@ deploy/
 ├── kubernetes/               # Kubernetes 原生部署
 │   ├── namespace.yaml        # 命名空间
 │   ├── configmap.yaml         # 配置映射
-│   ├── deployment.yaml        # 部署配置
+│   ├── pvc.yaml               # SQLite 数据卷声明
+│   ├── deployment.yaml        # 单副本部署配置
 │   ├── service.yaml           # 服务暴露
 │   └── ingress.yaml           # 入口配置
 ├── helm/                     # HELM Chart 部署
@@ -43,6 +44,8 @@ docker-compose up -d
 - S3 Balance API: http://localhost:8080
 - Grafana 面板: http://localhost:3000 (admin/admin123)
 - Prometheus: http://localhost:9090
+- 存活检查: http://localhost:8080/health
+- 就绪检查: http://localhost:8080/ready
 - 监控指标: http://localhost:8080/metrics
 
 ### 配置文件
@@ -51,61 +54,79 @@ docker-compose up -d
 - 负载均衡策略
 - 监控指标设置
 
-## ☸️ Kubernetes 部署（推荐生产环境）
+## Kubernetes：单副本 SQLite
 
-### 基础部署
+镜像必须包含独立的 `GET /health`（存活）和 `GET /ready`（就绪）端点。`/ready` 检查数据库连接；它不是所有后端 S3 存储桶的健康汇总。两种 Kubernetes 部署都不使用 `/metrics` 作为探针，因此关闭指标或给指标开启鉴权不会影响探针。
+
+SQLite 使用 `/app/data/s3-balance.db`，持久卷挂载在 `/app/data`。Kubernetes 默认使用 5 GiB `ReadWriteOnce` PVC；需要默认 StorageClass，或先指定可用的 StorageClass。Deployment 固定为单副本并采用 `Recreate`，因此更新时会有短暂停机。不应为 SQLite 手动扩容、启用 HPA，或让多个 Deployment 共用同一 SQLite 文件。`ReadWriteOnce` 本身并不保证同一节点上只有一个写入者。
+
+### 原生清单
+
+从仓库根目录执行（`ingress.yaml` 按需应用）：
+
 ```bash
-cd deploy/kubernetes
-kubectl apply -f namespace.yaml
-kubectl apply -f configmap.yaml
-kubectl apply -f deployment.yaml
-kubectl apply -f service.yaml
+kubectl apply -f deploy/kubernetes/namespace.yaml
+kubectl apply -f deploy/kubernetes/configmap.yaml
+kubectl apply -f deploy/kubernetes/pvc.yaml
+kubectl apply -f deploy/kubernetes/deployment.yaml
+kubectl apply -f deploy/kubernetes/service.yaml
+# kubectl apply -f deploy/kubernetes/ingress.yaml
 ```
 
-### 高可用部署
+**旧原生部署迁移：** 如果之前使用了 `emptyDir`，要在删除旧 Pod 或缩容前停止写入并分别备份现有 Pod 的 SQLite 数据。不同 Pod 的数据库不一定一致；确认权威副本后恢复到 PVC，不会自动复制或合并。若以前安装过独立 HPA，先执行 `kubectl delete hpa s3-balance-hpa -n s3-balance --ignore-not-found`；应用新清单不会移除旧 HPA。
+
+### Helm 默认配置
+
 ```bash
-kubectl apply -f hpa.yaml  # 水平自动扩缩容
-kubectl apply -f pdb.yaml  # Pod 中断预算
+helm upgrade --install s3-balance ./deploy/helm/s3-balance \
+  --namespace s3-balance --create-namespace
 ```
 
-### 外部访问
+`production-values.yaml` 仍使用单副本 SQLite；使用前替换镜像、域名、StorageClass 和存储桶等示例设置。不要把真实凭证提交到仓库。默认的 `ServiceMonitor` 和 `PrometheusRule` 需要 Prometheus Operator CRD；未安装这些 CRD 时，增加 `--set monitoring.serviceMonitor.enabled=false --set prometheusRule.enabled=false`。
+
+Chart 会拒绝 SQLite 多副本、HPA、关闭持久化或不匹配的数据库配置。自定义 `config.configYaml` 时，`database.type` 必须为 `sqlite`，`database.dsn` 必须是 `/app/data` 下的普通文件路径。旧 Helm 版本升级前请先停写并备份 PVC。如果已启用 SQLite HPA，先停用它并恢复单副本，然后再升级；检查复用的 values 不会保留旧的多副本或 HPA 设置。
+
+### 外部共享数据库：显式启用的验证配置
+
+此配置仅提供外部共享数据库接线方式，并不表示外部数据库已通过生产验证。**MySQL 尚未验证；不要将 PostgreSQL 视为可用于生产。** 默认仍为单副本，不启用 HPA；只有独立验证数据库兼容性、应用多副本行为和模式迁移后，才考虑扩容或开启 HPA。
+
+1. 参考 [`helm/external-db-config.example.yaml`](helm/external-db-config.example.yaml)，在仓库外私下准备完整的 `config.yaml`，填写同一个共享数据库的 DSN 和应用所需凭证。示例禁用 `auto_migrate`，需要事先准备并验证数据库模式；不要让多个副本并发执行应用自动迁移。
+2. 在 Helm 发布的命名空间中创建名为 `s3-balance-external-config` 的 Secret，确保键名为 `config.yaml`：
+
+   ```bash
+   kubectl create namespace s3-balance-external
+   kubectl -n s3-balance-external create secret generic s3-balance-external-config \
+     --from-file=config.yaml=/secure/path/config.yaml
+   ```
+
+3. 用独立发布名显式选用外部配置：
+
+   ```bash
+   helm upgrade --install s3-balance-external ./deploy/helm/s3-balance \
+     --namespace s3-balance-external \
+     -f deploy/helm/s3-balance/external-db-values.yaml
+   ```
+
+Chart 将 Secret 只读挂载为 `/app/config/config.yaml`；外部配置不生成应用 ConfigMap 或 SQLite PVC。Chart 无法在离线渲染时验证 Secret 内容、数据库连接或数据库兼容性。更新 DSN 后应重启应用。不要把现有 SQLite 发布直接切换为外部配置：切换会移除 Chart 管理的 PVC，而数据库内容不会自动迁移。
+
+### 离线渲染检查
+
 ```bash
-kubectl apply -f ingress.yaml
+chart=./deploy/helm/s3-balance
+helm lint "$chart"
+helm template sqlite "$chart"
+helm template prod "$chart" -f "$chart/production-values.yaml"
+helm template external "$chart" -f "$chart/external-db-values.yaml"
+# 以下应失败：
+helm template invalid "$chart" --set replicaCount=2
+helm template invalid "$chart" --set autoscaling.enabled=true
+helm template invalid "$chart" --set persistence.enabled=false
+helm template invalid "$chart" --set database.mode=external --set persistence.enabled=false
 ```
-
-### 配置说明
-- 使用 ConfigMap 管理配置文件
-- 支持 HPA 自动扩缩容
-- 集成集群 DNS 服务发现
-- 支持多环境配置（dev/test/prod）
-
-## 📊 HELM Chart 部署（推荐企业环境）
-
-### 安装 Chart
-```bash
-cd deploy/helm
-helm install s3-balance ./s3-balance
-```
-
-### 自定义参数
-```bash
-helm install s3-balance ./s3-balance -f custom-values.yaml
-```
-
-### 升级版本
-```bash
-helm upgrade s3-balance ./s3-balance
-```
-
-### HELM 优势
-- 参数化配置
-- 多环境管理
-- 版本控制
-- 依赖管理
 
 ## 🔧 监控集成
 
-所有的部署方案都集成了完整的监控系统：
+按需启用以下监控组件：
 
 ### Prometheus 指标
 - S3 Balance 业务指标
@@ -145,8 +166,7 @@ helm upgrade s3-balance ./s3-balance
 ## 📋 环境变量
 
 ### S3 Balance
-- `CONFIG_FILE`: 配置文件路径
-- `LOG_LEVEL`: 日志级别 (debug/info/warn/error)
+- 配置路径通过 `-config` 参数设置；镜像默认使用 `/app/config/config.yaml`。
 - `TZ`: 时区设置
 
 ### Prometheus
@@ -167,12 +187,6 @@ helm upgrade s3-balance ./s3-balance
 4. **备份**: 定期备份配置和数据库
 5. **监控**: 集成现有监控系统
 
-### 高可用建议
-1. **多副本**: 部署多个实例
-2. **负载均衡**: 集群内负载均衡
-3. **自动扩缩容**: 基于负载自动扩缩容
-4. **多区域**: 跨可用区部署
-
 ### 安全建议
 1. **镜像安全**: 使用官方基础镜像
 2. **访问控制**: 配置RBAC权限
@@ -191,13 +205,13 @@ kubectl logs <pod-name>
 
 **配置错误**
 ```bash
-kubectl get configmap s3-balance-config -o yaml
+kubectl get configmap s3-balance-config -n s3-balance -o yaml
 ```
 
 **服务无法访问**
 ```bash
-kubectl get service s3-balance-service
-kubectl get ingress s3-balance-ingress
+kubectl get service s3-balance-service -n s3-balance
+kubectl get ingress s3-balance-ingress -n s3-balance
 ```
 
 ### 性能调优
@@ -214,7 +228,7 @@ kubectl get ingress s3-balance-ingress
 scrape_configs:
   - job_name: 's3-balance'
     static_configs:
-      - targets: ['s3-balance-service.default.svc.cluster.local:8080']
+      - targets: ['s3-balance-service.s3-balance.svc.cluster.local:8080']
 ```
 
 ### 现有监控系统

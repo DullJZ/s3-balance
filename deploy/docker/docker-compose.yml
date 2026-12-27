@@ -15,7 +15,6 @@ services:
     networks:
       - monitoring
     restart: unless-stopped
-    command: ["/app/s3-balance", "-config", "/app/config/config.yaml"]
 
   # Prometheus 监控
   prometheus:

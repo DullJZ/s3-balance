@@ -5,6 +5,9 @@
 
 set -e
 
+# 所有部署路径相对于仓库根目录，与调用位置无关。
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
 # 显示帮助信息
 show_help() {
     echo "S3 Balance 快速部署脚本"
@@ -14,13 +17,13 @@ show_help() {
     echo "选项:"
     echo "  -m, --mode MODE     部署模式: docker|compose|kubernetes|helm"
     echo "  -e, --env ENV       环境: dev|test|prod (默认: dev)"
-    echo "  -b, --build         构建镜像"
+    echo "  -b, --build         构建镜像（Docker 或 Compose 模式）"
     echo "  -p, --port PORT     服务端口 (默认: 8080)"
     echo "  -h, --help          显示帮助信息"
     echo ""
     echo "示例:"
     echo "  ./start.sh -m compose -e prod"
-    echo "  ./start.sh -m kubernetes --build"
+    echo "  ./start.sh -m kubernetes"
     echo "  ./start.sh -m helm -e test"
 }
 
@@ -114,8 +117,7 @@ deploy_compose() {
     
     if [ "$BUILD" = true ]; then
         echo "🔨 构建 Docker 镜像..."
-        cd deploy/docker
-        docker build -t s3-balance:$MODE-$ENV -f Dockerfile ../..
+        docker build -t s3-balance:$MODE-$ENV -f deploy/docker/Dockerfile .
     fi
     
     echo "🚀 启动服务栈..."
@@ -142,35 +144,21 @@ deploy_kubernetes() {
     echo "☸️ Kubernetes 部署..."
     
     check_requirements kubectl "kubectl" || exit 1
-    check_requirements kubectl "Kubernetes 集群连接" || exit 1
-    
-    echo "🚀 应用 Kubernetes 配置..."
-    cd deploy/kubernetes
-    
-    # 替换环境变量
-    if [ "$ENV" != "dev" ]; then
-        # 根据环境替换镜像标签
-        sed -i.bak 's/image: s3-balance:latest/image: s3-balance:'"$ENV"'/' deployment.yaml
+
+    echo "应用单副本 SQLite 配置；旧部署请先按 deploy/README.md 迁移。"
+    kubectl apply -f deploy/kubernetes/namespace.yaml
+    kubectl apply -f deploy/kubernetes/configmap.yaml
+    kubectl apply -f deploy/kubernetes/pvc.yaml
+    if [ "$ENV" = "dev" ]; then
+        kubectl apply -f deploy/kubernetes/deployment.yaml
+    else
+        # 根据环境替换镜像标签，不修改仓库中的部署文件。
+        sed 's/image: s3-balance:latest/image: s3-balance:'"$ENV"'/' deploy/kubernetes/deployment.yaml \
+            | kubectl apply -f -
     fi
-    
-    kubectl apply -f namespace.yaml
-    kubectl apply -f configmap.yaml
-    kubectl apply -f deployment.yaml
-    kubectl apply -f service.yaml
-    kubectl apply -f ingress.yaml
-    
-    # 如果是生产环境，应用 HPA
-    if [ "$ENV" = "prod" ]; then
-        kubectl apply -f hpa.yaml
-        echo "📊 已启用水平自动扩缩容"
-    fi
-    
-    # 恢复配置文件
-    if [ -f deployment.yaml.bak ]; then
-        mv deployment.yaml.bak deployment.yaml
-    fi
-    
-    cd ../..
+    kubectl apply -f deploy/kubernetes/service.yaml
+    kubectl apply -f deploy/kubernetes/ingress.yaml
+
     echo "✅ Kubernetes 部署完成"
 }
 
@@ -179,33 +167,18 @@ deploy_helm() {
     echo "🔧 HELM Chart 部署..."
     
     check_requirements helm "HELM" || exit 1
-    check_requirements kubectl "kubectl" || exit 1
-    
-    echo "🚀 部署 HELM Chart..."
-    cd deploy/helm
-    
-    # 根据环境选择 values 文件
-    VALUES_FILE="values.yaml"
-    if [ "$ENV" = "prod" ] && [ -f "production-values.yaml" ]; then
-        VALUES_FILE="production-values.yaml"
+
+    local chart="./deploy/helm/s3-balance"
+    local -a values_args=()
+    if [ "$ENV" = "prod" ]; then
+        values_args=(-f "$chart/production-values.yaml")
     fi
-    
-    # 安装或升级 Chart
-    if helm status s3-balance-$ENV 2>/dev/null; then
-        echo "⬆️ 升级现有 HELM 发布..."
-        helm upgrade s3-balance-$ENV s3-balance -f $VALUES_FILE \
-            --namespace s3-balance-$ENV \
-            --create-namespace \
-            --wait
-    else
-        echo "📦 安装新的 HELM Chart..."
-        helm install s3-balance-$ENV s3-balance -f $VALUES_FILE \
-            --namespace s3-balance-$ENV \
-            --create-namespace \
-            --wait
-    fi
-    
-    cd ../..
+
+    helm upgrade --install "s3-balance-$ENV" "$chart" ${values_args[@]+"${values_args[@]}"} \
+        --namespace "s3-balance-$ENV" \
+        --create-namespace \
+        --wait
+
     echo "✅ HELM Chart 部署完成"
 }
 
@@ -251,7 +224,7 @@ post_deploy() {
             echo ""
             echo "📋 常用命令："
             echo "  kubectl logs -f deployment/s3-balance-deployment -n s3-balance"
-            echo "  kubectl scale deployment s3-balance-deployment --replicas=5 -n s3-balance"
+            echo "  kubectl get pvc s3-balance-data -n s3-balance"
             ;;
         
         helm)

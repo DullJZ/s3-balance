@@ -32,7 +32,6 @@ services:
     environment:
       - TZ=Asia/Shanghai
     restart: unless-stopped
-    command: ["/app/s3-balance", "-config", "/app/config/config.yaml"]
 ```
 #### 含Prometheus & Grafana监控
 

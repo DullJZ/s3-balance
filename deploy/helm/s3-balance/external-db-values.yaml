@@ -1,0 +1,12 @@
+# Opt-in layout for testing with a shared external database; not a production recommendation.
+replicaCount: 1
+
+database:
+  mode: external
+  existingSecret: s3-balance-external-config
+
+persistence:
+  enabled: false
+
+autoscaling:
+  enabled: false

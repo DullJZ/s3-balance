@@ -1,3 +1,4 @@
+{{- include "s3-balance.validateDatabase" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -10,10 +11,14 @@ spec:
   replicas: {{ .Values.replicaCount }}
   {{- end }}
   strategy:
+    {{- if eq .Values.database.mode "sqlite" }}
+    type: Recreate
+    {{- else }}
     type: RollingUpdate
     rollingUpdate:
       maxUnavailable: 1
       maxSurge: 1
+    {{- end }}
   selector:
     matchLabels:
       {{- include "s3-balance.selectorLabels" . | nindent 6 }}
@@ -46,7 +51,7 @@ spec:
           value: "Asia/Shanghai"
         livenessProbe:
           httpGet:
-            path: /metrics
+            path: /health
             port: http
           initialDelaySeconds: 30
           periodSeconds: 10
@@ -54,7 +59,7 @@ spec:
           failureThreshold: 3
         readinessProbe:
           httpGet:
-            path: /metrics
+            path: /ready
             port: http
           initialDelaySeconds: 10
           periodSeconds: 5
@@ -66,18 +71,24 @@ spec:
         - name: config
           mountPath: /app/config
           readOnly: true
+        {{- if eq .Values.database.mode "sqlite" }}
         - name: data
           mountPath: /app/data
+        {{- end }}
       volumes:
       - name: config
+        {{- if eq .Values.database.mode "external" }}
+        secret:
+          secretName: {{ .Values.database.existingSecret | quote }}
+          items:
+          - key: config.yaml
+            path: config.yaml
+        {{- else }}
         configMap:
           name: {{ include "s3-balance.fullname" . }}-config
       - name: data
-        {{- if .Values.persistence.enabled }}
         persistentVolumeClaim:
           claimName: {{ include "s3-balance.fullname" . }}-data
-        {{- else }}
-        emptyDir: {}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
