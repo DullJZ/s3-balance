@@ -95,7 +95,8 @@ go build -o s3-balance cmd/s3-balance/main.go
 
 ## API & 测试
 
-- 默认监听 `http://localhost:8080`，支持 `GET /health` 健康检查、`GET /metrics` 指标（配置 `metrics.token` 后需携带 `Authorization: Bearer <token>`）。
+- 默认监听 `http://localhost:8080`。服务域名上的 `GET /health` 检查进程存活，`GET /ready` 在两秒内检查数据库连接（失败返回 `503`）；无需认证，也不依赖指标配置。路径风格访问时不要将 `health` 或 `ready` 用作桶名；虚拟主机风格的同名对象不受影响。
+- `GET /metrics` 暴露指标（配置 `metrics.token` 后需携带 `Authorization: Bearer <token>`）。
 - 可使用 AWS CLI、s3cmd、MinIO Client 或 `python3 scripts/test_virtual_bucket_s3.py` 验证兼容性；脚本运行前需修改 endpoint 与凭据。
 - 推荐使用 SigV4、路径风格和 `s3api.proxy_mode: true`。重定向模式要求客户端能跟随下载重定向并访问后端。
 - 流式上传支持 `STREAMING-UNSIGNED-PAYLOAD-TRAILER`、`STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 与 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`；请求仍按 `auth_required` 配置进行 SigV4 校验，签名分块会逐块校验 `chunk-signature` 链及 trailer 签名。网关先将解码数据写入临时文件并验证校验和（单请求最多 5 GiB），未知或畸形的 `aws-chunked` 变体不会被当成普通对象写入。运行环境应为临时目录预留磁盘空间。

@@ -47,6 +47,10 @@ RUN mkdir -p /app/config /app/data
 # 暴露端口
 EXPOSE 8080
 
+# Alpine 自带 wget。存活探针与可选 Prometheus 指标分离。
+HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=3 \
+    CMD wget -q -O /dev/null http://127.0.0.1:8080/health || exit 1
+
 # 运行应用
 ENTRYPOINT ["/app/s3-balance"]
 CMD ["-config", "/app/config/config.yaml"]

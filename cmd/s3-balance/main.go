@@ -129,11 +129,8 @@ func main() {
 
 	// 设置路由；虚拟桶域名下的路径均属于 S3 对象，不交给管理端点。
 	router := mux.NewRouter()
-	serviceRoute := func() *mux.Route {
-		return router.NewRoute().MatcherFunc(func(r *http.Request, _ *mux.RouteMatch) bool {
-			return !s3Handler.IsVirtualHostRequest(r)
-		})
-	}
+	serviceRoute := newServiceRoute(router, s3Handler.IsVirtualHostRequest)
+	registerProbeRoutes(serviceRoute, database.HealthCheck)
 
 	// 添加指标端点
 	if cfg.Metrics.Enabled {
@@ -228,6 +225,31 @@ func main() {
 }
 
 // CORS中间件
+const readinessTimeout = 2 * time.Second
+
+func newServiceRoute(router *mux.Router, isVirtualHost func(*http.Request) bool) func() *mux.Route {
+	return func() *mux.Route {
+		return router.NewRoute().MatcherFunc(func(r *http.Request, _ *mux.RouteMatch) bool {
+			return !isVirtualHost(r)
+		})
+	}
+}
+
+func registerProbeRoutes(serviceRoute func() *mux.Route, ping func(context.Context) error) {
+	serviceRoute().Path("/health").Methods(http.MethodGet).HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	serviceRoute().Path("/ready").Methods(http.MethodGet).HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), readinessTimeout)
+		defer cancel()
+		if err := ping(ctx); err != nil {
+			http.Error(w, "service not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")

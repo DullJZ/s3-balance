@@ -93,7 +93,8 @@ go build -o s3-balance cmd/s3-balance/main.go
 
 ## API & Testing
 
-- Default listening at `http://localhost:8080`, supports `GET /health` for health checks and `GET /metrics` for metrics (if `metrics.token` is set, send `Authorization: Bearer <token>`).
+- The service listens at `http://localhost:8080` by default. `GET /health` checks liveness; `GET /ready` checks database connectivity with a two-second deadline and returns `503` on failure. Both probes are unauthenticated and independent of metrics. Reserve `health` and `ready` as path-style bucket names; object keys on virtual bucket hosts are unaffected.
+- `GET /metrics` exposes metrics (if `metrics.token` is set, send `Authorization: Bearer <token>`).
 - Compatibility can be verified using AWS CLI, s3cmd, MinIO Client, or `python3 test_virtual_bucket_s3.py`. Modify the endpoint and credentials in the script before running.
 
 ## Project Structure
