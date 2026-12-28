@@ -7,6 +7,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: build-and-publish-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   test:
     name: Go checks and desktop replay
@@ -26,7 +30,7 @@ jobs:
       with:
         go-version-file: go.mod
 
-    # The test runner has its own checkout. Publish jobs download the real UI separately.
+    # The test runner has its own checkout. Publish jobs share a separate production UI build.
     - name: Create test-only embed fixture
       run: |
         mkdir -p internal/webui/dist
@@ -77,99 +81,126 @@ jobs:
         S3_BALANCE_DESKTOP_TEST_BACKEND="$endpoint" \
           go test -count=1 -v ./internal/api -run '^TestDesktopClientReplay'
 
-  build-docker:
-    name: Build and Publish Docker Image
+  prepare:
+    name: Check release version and build frontend
     needs: test
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
     steps:
-    - name: Check out repository
-      uses: actions/checkout@v2
-
-    - name: Set VERSION
-      run: |
-        echo "VERSION=$(cat VERSION | tr -d '\n')" >> $GITHUB_ENV
-
-    - name: Download frontend assets
-      run: |
-        echo "Downloading latest frontend build from s3-balance-web..."
-        LATEST_RELEASE=$(curl -s https://api.github.com/repos/DullJZ/s3-balance-web/releases/latest | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-        echo "Latest frontend release: $LATEST_RELEASE"
-
-        curl -L -o dist.tar.gz "https://github.com/DullJZ/s3-balance-web/releases/download/$LATEST_RELEASE/dist.tar.gz"
-
-        mkdir -p internal/webui/dist
-        tar -xzf dist.tar.gz -C internal/webui/dist/
-        rm dist.tar.gz
-
-        echo "Frontend assets downloaded and extracted to internal/webui/dist"
-        ls -la internal/webui/dist/
-
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v2
+    - uses: actions/checkout@v4
       with:
-        install: true
-        use: true
-
-    - name: Install QEMU for multi-platform builds
-      uses: docker/setup-qemu-action@v2
+        persist-credentials: false
+    - name: Check whether VERSION is new
+      id: version
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        version=$(tr -d '\r\n' < VERSION)
+        if [[ ! $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::VERSION must be vMAJOR.MINOR.PATCH"
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$version" --jq '.[].ref')
+        if grep -Fxq "refs/tags/$version" <<< "$tags"; then
+          echo "::notice::$version exists. Skipping the GitHub release and versioned Docker tag."
+          echo 'publish=false' >> "$GITHUB_OUTPUT"
+        else
+          echo 'publish=true' >> "$GITHUB_OUTPUT"
+        fi
+    - name: Check out the matching management UI
+      uses: actions/checkout@v4
       with:
-        platforms: all
+        repository: DullJZ/s3-balance-web
+        ref: 4b78da4b540815308fbb0c65d1ca44bb6f592dc6
+        path: frontend
+        persist-credentials: false
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: npm
+        cache-dependency-path: frontend/package-lock.json
+    - name: Build management UI
+      working-directory: frontend
+      run: |
+        npm ci --no-audit --no-fund
+        npm run build
+        test -s dist/index.html
+    - uses: actions/upload-artifact@v4
+      with:
+        name: management-ui
+        path: frontend/dist/
+        if-no-files-found: error
+        retention-days: 1
+
+  build-docker:
+    name: Build and Publish Docker Image
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: actions/download-artifact@v4
+      with:
+        name: management-ui
+        path: internal/webui/dist
+    - name: Select Docker tags
+      id: tags
+      env:
+        IMAGE: ${{ secrets.DOCKER_USERNAME }}/s3-balance
+        VERSION: ${{ needs.prepare.outputs.version }}
+        PUBLISH: ${{ needs.prepare.outputs.publish }}
+      run: |
+        tags="$IMAGE:latest"
+        if [[ $PUBLISH == true ]]; then
+          tags="$tags,$IMAGE:$VERSION"
+        fi
+        echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
+    - uses: docker/setup-qemu-action@v3
+    - uses: docker/setup-buildx-action@v3
 
     - name: Log in to Docker Hub
-      uses: docker/login-action@v1
+      uses: docker/login-action@v3
       with:
         username: ${{ secrets.DOCKER_USERNAME }}
         password: ${{ secrets.DOCKER_PASSWORD }}
 
-    - name: Copy Dockerfile
-      run: |
-        cp deploy/docker/Dockerfile .
-
     - name: Build and push Docker image
-      uses: docker/build-push-action@v2
+      uses: docker/build-push-action@v6
       with:
         context: .
+        file: deploy/docker/Dockerfile
         platforms: linux/amd64,linux/arm64,linux/arm/v7
         push: true
-        tags: |
-          ${{ secrets.DOCKER_USERNAME }}/s3-balance:latest
-          ${{ secrets.DOCKER_USERNAME }}/s3-balance:${{ env.VERSION }}
+        tags: ${{ steps.tags.outputs.tags }}
 
   build-binary:
     name: Build and Release Binary
-    needs: test
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: write
     steps:
-    - name: Check out repository
-      uses: actions/checkout@v2
-
-    - name: Set VERSION
-      run: |
-        echo "VERSION=$(cat VERSION | tr -d '\n')" >> $GITHUB_ENV
-
-    - name: Download frontend assets
-      run: |
-        echo "Downloading latest frontend build from s3-balance-web..."
-        LATEST_RELEASE=$(curl -s https://api.github.com/repos/DullJZ/s3-balance-web/releases/latest | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-        echo "Latest frontend release: $LATEST_RELEASE"
-
-        curl -L -o dist.tar.gz "https://github.com/DullJZ/s3-balance-web/releases/download/$LATEST_RELEASE/dist.tar.gz"
-
-        mkdir -p internal/webui/dist
-        tar -xzf dist.tar.gz -C internal/webui/dist/
-        rm dist.tar.gz
-
-        echo "Frontend assets downloaded and extracted to internal/webui/dist"
-        ls -la internal/webui/dist/
-
-    - name: Setup Go
-      uses: actions/setup-go@v2
+    - uses: actions/checkout@v4
       with:
-        go-version: '^1.24'
+        persist-credentials: false
+    - uses: actions/download-artifact@v4
+      with:
+        name: management-ui
+        path: internal/webui/dist
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
 
     - name: Build Binary
       run: |
@@ -182,79 +213,15 @@ jobs:
           fi
           GOOS=$GOOS GOARCH=$GOARCH go build -o $output_name cmd/s3-balance/main.go
         done
-    
+
         sudo apt-get update
         sudo apt-get install -y upx
-        upx --best --lzma build/S3Balance_* || true
+        upx --best --lzma build/S3Balance_linux_* build/S3Balance_windows_amd64.exe || echo "::warning::UPX compression failed"
 
-    - name: Create Release
-      id: create_release
-      uses: actions/create-release@v1
-      continue-on-error: true
+    - name: Publish binaries for this commit
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        tag_name: ${{ env.VERSION }}
-        release_name: Release ${{ env.VERSION }}
-        draft: false
-        prerelease: false
-
-    - name: Upload Linux AMD64 Release Asset
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ steps.create_release.outputs.upload_url }}
-        asset_path: ./build/S3Balance_linux_amd64
-        asset_name: S3Balance_linux_amd64
-        asset_content_type: application/octet-stream
-
-    - name: Upload Linux ARM64 Release Asset
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ steps.create_release.outputs.upload_url }}
-        asset_path: ./build/S3Balance_linux_arm64
-        asset_name: S3Balance_linux_arm64
-        asset_content_type: application/octet-stream
-
-    - name: Upload Darwin AMD64 Release Asset
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ steps.create_release.outputs.upload_url }}
-        asset_path: ./build/S3Balance_darwin_amd64
-        asset_name: S3Balance_darwin_amd64
-        asset_content_type: application/octet-stream
-
-    - name: Upload Darwin ARM64 Release Asset
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ steps.create_release.outputs.upload_url }}
-        asset_path: ./build/S3Balance_darwin_arm64
-        asset_name: S3Balance_darwin_arm64
-        asset_content_type: application/octet-stream
-
-    - name: Upload Windows AMD64 Release Asset
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ steps.create_release.outputs.upload_url }}
-        asset_path: ./build/S3Balance_windows_amd64.exe
-        asset_name: S3Balance_windows_amd64.exe
-        asset_content_type: application/octet-stream
-
-    - name: Upload Windows ARM64 Release Asset
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ steps.create_release.outputs.upload_url }}
-        asset_path: ./build/S3Balance_windows_arm64.exe
-        asset_name: S3Balance_windows_arm64.exe
-        asset_content_type: application/octet-stream
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ needs.prepare.outputs.version }}
+      run: |
+        gh release create "$VERSION" build/S3Balance_* \
+          --target "$GITHUB_SHA" --title "Release $VERSION" --generate-notes
